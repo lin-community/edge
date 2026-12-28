@@ -1,0 +1,407 @@
+//! L7 upstream pool with Weighted Round-Robin / Least-Conn load balancing, passive health
+//! tracking, `resilience` CircuitBreaker & bounded KeyedLimiter, and real HTTP/1.1 forwarding.
+
+import bytes
+import resilience
+import std.net
+import std.strings
+import std.time
+
+struct UpstreamNode {
+	host: String
+	port: I64
+	weight: I64
+	currentWeight: I64
+	activeConns: I64
+	breaker: resilience.CircuitBreaker
+	totalReqs: I64
+	totalErrors: I64
+}
+
+/// Snapshot of one upstream target for dashboard and metrics.
+pub struct UpstreamNodeStats {
+	pub pool: String
+	pub addr: String
+	pub weight: I64
+	pub activeConns: I64
+	pub breakerState: String
+	pub totalReqs: I64
+	pub totalErrors: I64
+}
+
+struct UpstreamPoolState {
+	name: String
+	policy: BalancePolicy
+	nodes: List[UpstreamNode]
+	allowLoopback: Bool
+}
+
+/// Thread-safe L7 upstream load-balancing pool with per-node `resilience.CircuitBreaker`.
+pub struct UpstreamPool {
+	state: ^UpstreamPoolState
+	lock: EdgeLock
+}
+
+def UpstreamPool {
+	pub fun New(
+		cfg: UpstreamPoolConfig,
+		allowLoopback: Bool,
+		failureThreshold: I64,
+		openDurationMs: I64,
+	) -> UpstreamPool ! EdgeError {
+		let nodes = List[UpstreamNode].WithCapacity(cfg.targets.Len())
+		let bOpts = resilience.BreakerOptions{
+			failureThreshold: if failureThreshold < 1 {
+				5
+			} else {
+				failureThreshold
+			}
+			openDurationMs: if openDurationMs < 100 {
+				15000
+			} else {
+				openDurationMs
+			}
+			halfOpenMaxProbes: 2
+			successThreshold: 2
+		}
+		var i: I64 = 0
+		for i < cfg.targets.Len() {
+			let t = cfg.targets[i]
+			try ValidateUpstreamHost(t.host, allowLoopback)
+			let cb = match resilience.CircuitBreaker.New(bOpts) {
+				.Ok(b) => b
+				.Err(e) => return .Err(EdgeError.New(.ConfigError, e.ToString()))
+			}
+			nodes.Push(UpstreamNode{
+				host: t.host
+				port: t.port
+				weight: if t.weight < 1 { 1 } else { t.weight }
+				currentWeight: 0
+				activeConns: 0
+				breaker: cb
+				totalReqs: 0
+				totalErrors: 0
+			})
+			i += 1
+		}
+		.Ok(UpstreamPool{
+			state: box UpstreamPoolState{
+				name: cfg.name
+				policy: cfg.policy
+				nodes: nodes
+				allowLoopback: allowLoopback
+			}
+			lock: EdgeLock.New()
+		})
+	}
+
+	/// Selects the next healthy node index using smooth Weighted Round-Robin or Least-Conn,
+	/// skipping targets whose circuit breaker is currently `Open`.
+	pub fun PickNode(self) -> ?I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		let n = (*st).nodes.Len()
+		if n == 0 {
+			return .None
+		}
+		let nowMs = resilience.MonotonicNowMs()
+		match (*st).policy {
+			.WeightedRoundRobin => {
+				var totalWeight: I64 = 0
+				var bestIdx: I64 = -1
+				var bestCw: I64 = -0x7FFFFFFFFFFFFFFF
+				var i: I64 = 0
+				for i < n {
+					if (*st).nodes[i].breaker.AllowAt(nowMs) {
+						(*st).nodes[i].currentWeight += (*st).nodes[i].weight
+						totalWeight += (*st).nodes[i].weight
+						if (*st).nodes[i].currentWeight > bestCw {
+							bestCw = (*st).nodes[i].currentWeight
+							bestIdx = i
+						}
+					}
+					i += 1
+				}
+				if bestIdx >= 0 {
+					(*st).nodes[bestIdx].currentWeight -= totalWeight
+					(*st).nodes[bestIdx].activeConns += 1
+					(*st).nodes[bestIdx].totalReqs += 1
+					return .Some(bestIdx)
+				}
+				.None
+			}
+			.LeastConn => {
+				var bestIdx: I64 = -1
+				var minScore: I64 = 0x7FFFFFFFFFFFFFFF
+				var i: I64 = 0
+				for i < n {
+					if (*st).nodes[i].breaker.AllowAt(nowMs) {
+						let score = (*st).nodes[i].activeConns * 1000 / (*st).nodes[i].weight
+						if score < minScore {
+							minScore = score
+							bestIdx = i
+						}
+					}
+					i += 1
+				}
+				if bestIdx >= 0 {
+					(*st).nodes[bestIdx].activeConns += 1
+					(*st).nodes[bestIdx].totalReqs += 1
+					return .Some(bestIdx)
+				}
+				.None
+			}
+		}
+	}
+
+	/// Releases an active connection slot and feeds outcome to the node's `CircuitBreaker`.
+	pub fun FinishNode(self, idx: I64, ok: Bool) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		if idx < 0 || idx >= (*st).nodes.Len() {
+			return
+		}
+		if (*st).nodes[idx].activeConns > 0 {
+			(*st).nodes[idx].activeConns -= 1
+		}
+		let nowMs = resilience.MonotonicNowMs()
+		if ok {
+			(*st).nodes[idx].breaker.RecordSuccessAt(nowMs)
+		} else {
+			(*st).nodes[idx].totalErrors += 1
+			(*st).nodes[idx].breaker.RecordFailureAt(nowMs)
+		}
+	}
+
+	pub fun NodeAddr(self, idx: I64) -> String {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let n = (*self.state).nodes[idx]
+		n.host + ":" + n.port.ToString()
+	}
+
+	pub fun NodeHost(self, idx: I64) -> String {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).nodes[idx].host
+	}
+
+	pub fun Stats(self) -> List[UpstreamNodeStats] {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		let out: List[UpstreamNodeStats] = []
+		let nowMs = resilience.MonotonicNowMs()
+		var i: I64 = 0
+		for i < (*st).nodes.Len() {
+			let nd = (*st).nodes[i]
+			out.Push(UpstreamNodeStats{
+				pool: (*st).name
+				addr: nd.host + ":" + nd.port.ToString()
+				weight: nd.weight
+				activeConns: nd.activeConns
+				breakerState: nd.breaker.StateAt(nowMs).ToString()
+				totalReqs: nd.totalReqs
+				totalErrors: nd.totalErrors
+			})
+			i += 1
+		}
+		out
+	}
+}
+
+/// Returns `true` for RFC 9110 hop-by-hop headers that must be stripped before proxying.
+pub fun IsHopByHopHeader(lowerName: String) -> Bool {
+	lowerName == "connection" || lowerName == "keep-alive" ||
+		lowerName == "proxy-authenticate" || lowerName == "proxy-authorization" ||
+		lowerName == "te" || lowerName == "trailers" || lowerName == "transfer-encoding" ||
+		lowerName == "upgrade"
+}
+
+/// Returns `true` if HTTP `method` is safe/idempotent for automatic upstream retry.
+pub fun IsIdempotentMethod(method: String) -> Bool {
+	method == "GET" || method == "HEAD" || method == "OPTIONS"
+}
+
+/// Encodes an outbound HTTP/1.1 proxy request, stripping hop-by-hop headers and injecting
+/// `X-Forwarded-For`, `X-Forwarded-Proto`, and `Via: 1.1 lin-edge`.
+pub fun BuildUpstreamRequestBytes(req: EdgeRequest, upstreamHostPort: String) -> List[U8] {
+	let sb = StringBuilder.WithCapacity(256)
+	sb.Append(req.method)
+	sb.Append(" ")
+	sb.Append(req.target)
+	sb.Append(" HTTP/1.1\r\n")
+	sb.Append("Host: ")
+	sb.Append(upstreamHostPort)
+	sb.Append("\r\n")
+	sb.Append("Connection: close\r\n")
+
+	var xff = req.clientIp
+	for k in req.headers.Keys() {
+		if k == "host" || IsHopByHopHeader(k) || k == "content-length" {
+			continue
+		}
+		let v = req.headers.GetOr(k, "")
+		if k == "x-forwarded-for" {
+			if v.Len() > 0 {
+				xff = v + ", " + req.clientIp
+			}
+			continue
+		}
+		sb.Append(k)
+		sb.Append(": ")
+		sb.Append(v)
+		sb.Append("\r\n")
+	}
+	sb.Append("X-Forwarded-For: ")
+	sb.Append(xff)
+	sb.Append("\r\nX-Forwarded-Proto: http\r\nVia: 1.1 lin-edge\r\n")
+	if req.body.Len() > 0 {
+		sb.Append("Content-Length: ")
+		sb.Append(req.body.Len().ToString())
+		sb.Append("\r\n")
+	}
+	sb.Append("\r\n")
+	let head = sb.Build()
+	let out = List[U8].WithCapacity(head.Len() + req.body.Len())
+	out.AppendSlice(head.Bytes())
+	if req.body.Len() > 0 {
+		out.AppendSlice(req.body.AsSlice())
+	}
+	out
+}
+
+/// Parses an HTTP/1.1 upstream response buffer into `EdgeResponse`, stripping hop-by-hop headers.
+pub fun ParseUpstreamResponse(raw: Slice[U8]) -> EdgeResponse ! EdgeError {
+	let hdrEnd = bytes.FindBytesSlice(raw, "\r\n\r\n".Bytes())
+	if hdrEnd < 0 {
+		return .Err(EdgeError.New(.UpstreamError, "incomplete upstream HTTP response"))
+	}
+	let lineEnd = FindCrlfFrom(raw, 0)
+	if lineEnd <= 0 {
+		return .Err(EdgeError.New(.UpstreamError, "malformed upstream status line"))
+	}
+	let statusLine = String.FromBytes(raw[0..lineEnd])
+	let sp1 = match statusLine.IndexOf(" ") {
+		.Some(i) => i
+		.None => return .Err(EdgeError.New(.UpstreamError, "malformed upstream status line"))
+	}
+	let rest = statusLine.Slice(sp1 + 1, statusLine.Len())
+	let codeStr = match rest.IndexOf(" ") {
+		.Some(i) => rest.Slice(0, i)
+		.None => rest
+	}
+	let status = match ParseStrictDecimalI64(codeStr) {
+		.Some(c) => c
+		.None => return .Err(EdgeError.New(.UpstreamError, "invalid upstream status code"))
+	}
+	let headers: Map[String, String] = [:]
+	var pos = lineEnd + 2
+	for pos < hdrEnd {
+		let nextEnd = FindCrlfFrom(raw, pos)
+		if nextEnd < 0 || nextEnd > hdrEnd {
+			break
+		}
+		let line = String.FromBytes(raw[pos..nextEnd])
+		if let .Some(col) = line.IndexOf(":") {
+			let name = line.Slice(0, col).Trim()
+			let lower = name.ToAsciiLower()
+			let val = line.Slice(col + 1, line.Len()).Trim()
+			if !IsHopByHopHeader(lower) && lower != "content-length" {
+				headers.Set(name, val)
+			}
+		}
+		pos = nextEnd + 2
+	}
+	let bodyStart = hdrEnd + 4
+	let bodyLen = raw.Len() - bodyStart
+	let body = List[U8].WithCapacity(bodyLen)
+	if bodyLen > 0 {
+		body.AppendSlice(raw[bodyStart..raw.Len()])
+	}
+	.Ok(EdgeResponse{
+		status: status
+		reason: HttpReasonPhrase(status)
+		headers: headers
+		body: body
+	})
+}
+
+/// Forwards an HTTP/1.1 request over TCP to `pool` with SSRF re-validation, WRR/LeastConn,
+/// circuit breaker protection, and automatic idempotent retry.
+@When(BuildTarget.HAS_NET)
+pub fun ForwardToUpstreamPool(pool: UpstreamPool, req: EdgeRequest, maxResponseBytes: I64) -> EdgeResponse ! EdgeError {
+	let maxAttempts = if IsIdempotentMethod(req.method) { 2 } else { 1 }
+	var attempt: I64 = 0
+	var lastErr = EdgeError.New(.UpstreamError, "no healthy upstream targets available")
+	for attempt < maxAttempts {
+		let idx = match pool.PickNode() {
+			.Some(i) => i
+			.None => return .Err(lastErr)
+		}
+		let addrStr = pool.NodeAddr(idx)
+		match ForwardOnceTcp(addrStr, req, maxResponseBytes) {
+			.Ok(resp) => {
+				let healthy = resp.status < 500
+				pool.FinishNode(idx, healthy)
+				return .Ok(resp)
+			}
+			.Err(e) => {
+				pool.FinishNode(idx, false)
+				lastErr = e
+			}
+		}
+		attempt += 1
+	}
+	.Err(lastErr)
+}
+
+@When(BuildTarget.HAS_NET)
+fun ForwardOnceTcp(addrStr: String, req: EdgeRequest, maxResponseBytes: I64) -> EdgeResponse ! EdgeError {
+	let addr = match net.SocketAddr.Parse(addrStr) {
+		.Some(a) => a
+		.None => return .Err(EdgeError.New(.UpstreamError, "invalid upstream socket addr: " + addrStr))
+	}
+	var conn = match net.TcpStream.Connect(addr) {
+		.Ok(s) => s
+		.Err(e) => return .Err(EdgeError.New(.UpstreamError, "connect upstream failed: " + e.ToString()))
+	}
+	defer conn.Close()
+	conn.SetReadTimeout(time.Duration.FromMillis(5000))
+	conn.SetWriteTimeout(time.Duration.FromMillis(5000))
+
+	let wireReq = BuildUpstreamRequestBytes(req, addrStr)
+	let sl = wireReq.AsSlice()
+	var written: I64 = 0
+	for written < sl.Len() {
+		match conn.Write(sl[written..sl.Len()]) {
+			.Ok(n) => {
+				if n <= 0 {
+					return .Err(EdgeError.New(.UpstreamError, "short write to upstream"))
+				}
+				written += n
+			}
+			.Err(e) => return .Err(EdgeError.New(.UpstreamError, "write upstream failed: " + e.ToString()))
+		}
+	}
+
+	let respBuf = List[U8].WithCapacity(4096)
+	for true {
+		let remainCap = maxResponseBytes - respBuf.Len()
+		if remainCap <= 0 {
+			return .Err(EdgeError.New(.PayloadTooLarge, "upstream response exceeds limit"))
+		}
+		let chunk = if remainCap > 16384 { 16384 } else { remainCap }
+		match conn.Read(respBuf, chunk) {
+			.Ok(n) => {
+				if n == 0 {
+					break
+				}
+			}
+			.Err(_) => break
+		}
+	}
+	ParseUpstreamResponse(respBuf.AsSlice())
+}

@@ -1,0 +1,230 @@
+//! Built-in `lin-fn` Serverless edge function runtime supporting `NativeInline` handlers,
+//! versioned hot-update swaps & instant rollback, and strict `WasmSandboxBudget` fuel/size caps.
+
+import std.time
+
+/// Hard execution resource budget enforced on every `lin-fn` invocation.
+pub struct WasmSandboxBudget {
+	pub maxInputBytes: I64 = 65536
+	pub maxOutputBytes: I64 = 262144
+	pub maxSteps: I64 = 100_000
+	pub timeoutMs: I64 = 100
+}
+
+def WasmSandboxBudget {
+	pub fun Default() -> WasmSandboxBudget {
+		WasmSandboxBudget{}
+	}
+}
+
+/// Execution context passed to an edge function handler with step-fuel metering.
+pub struct FnContext {
+	pub request: EdgeRequest
+	pub budget: WasmSandboxBudget
+	pub stepsUsed: ^I64
+	pub startedNanos: I64
+}
+
+def FnContext {
+	/// Consumes `cost` execution steps and enforces both `maxSteps` and `timeoutMs` hard quotas.
+	pub fun ConsumeFuel(self, cost: I64) -> Unit ! EdgeError {
+		let next = *self.stepsUsed + cost
+		if next > self.budget.maxSteps {
+			return .Err(EdgeError.New(.BudgetExceeded, "lin-fn exceeded maxSteps fuel quota"))
+		}
+		*self.stepsUsed = next
+		let elapsedMs = (time.NowNanos() - self.startedNanos) / 1_000_000
+		if elapsedMs > self.budget.timeoutMs {
+			return .Err(EdgeError.New(.BudgetExceeded, "lin-fn exceeded timeoutMs quota"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Edge function handler signature.
+pub type EdgeFnHandler = (FnContext) -> EdgeResponse ! EdgeError
+
+/// Per-function telemetry snapshot.
+pub struct FnStats {
+	pub name: String
+	pub activeVersion: I64
+	pub coldStarts: I64
+	pub warmCalls: I64
+	pub budgetErrors: I64
+	pub lastLatencyMicros: I64
+}
+
+struct FnEntry {
+	name: String
+	versions: List[EdgeFnHandler]
+	activeIdx: I64
+	activeVersionStr: String
+	budget: WasmSandboxBudget
+	warmed: Bool
+	coldStarts: I64
+	warmCalls: I64
+	budgetErrors: I64
+	lastLatencyMicros: I64
+}
+
+struct FnRuntimeState {
+	funcs: Map[String, FnEntry]
+}
+
+/// Thread-safe built-in `lin-fn` Serverless runtime with atomic version hot-swap & rollback.
+pub struct FnRuntime {
+	state: ^FnRuntimeState
+	lock: EdgeLock
+}
+
+def FnRuntime {
+	pub fun New() -> FnRuntime {
+		FnRuntime{ state: box FnRuntimeState{ funcs: [:] }; lock: EdgeLock.New() }
+	}
+
+	/// Registers or deploys a new hot-swappable version of function `name` (returns version >= 1).
+	pub fun Deploy(self, name: String, budget: WasmSandboxBudget, handler: EdgeFnHandler) -> I64 ! EdgeError {
+		if name.Len() == 0 || name.Len() > 64 {
+			return .Err(EdgeError.New(.BadRequest, "invalid lin-fn name"))
+		}
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		match (*st).funcs.Get(name) {
+			.Some(existing) => {
+				var updated = existing
+				updated.versions.Push(handler)
+				updated.activeIdx = updated.versions.Len() - 1
+				updated.activeVersionStr = (updated.activeIdx + 1).ToString()
+				updated.budget = budget
+				(*st).funcs.Set(name, updated)
+				.Ok(updated.activeIdx + 1)
+			}
+			.None => {
+				let vers: List[EdgeFnHandler] = [handler]
+				(*st).funcs.Set(name, FnEntry{
+					name: name
+					versions: vers
+					activeIdx: 0
+					activeVersionStr: "1"
+					budget: budget
+					warmed: false
+					coldStarts: 0
+					warmCalls: 0
+					budgetErrors: 0
+					lastLatencyMicros: 0
+				})
+				.Ok(1)
+			}
+		}
+	}
+
+	/// Atomically rolls back `name` to its immediately preceding deployed version.
+	pub fun Rollback(self, name: String) -> I64 ! EdgeError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		match (*st).funcs.Get(name) {
+			.Some(existing) => {
+				if existing.activeIdx <= 0 {
+					return .Err(EdgeError.New(.BadRequest, "no previous lin-fn version to roll back to"))
+				}
+				var updated = existing
+				updated.activeIdx -= 1
+				updated.activeVersionStr = (updated.activeIdx + 1).ToString()
+				(*st).funcs.Set(name, updated)
+				.Ok(updated.activeIdx + 1)
+			}
+			.None => .Err(EdgeError.New(.NotFound, "lin-fn not found: " + name))
+		}
+	}
+
+	/// Invokes `name` enforcing `maxInputBytes`, `maxSteps`, `timeoutMs`, and `maxOutputBytes`.
+	pub fun Invoke(self, name: String, req: EdgeRequest) -> EdgeResponse {
+		self.lock.Lock()
+		let entryOpt = (*self.state).funcs.Get(name)
+		self.lock.Unlock()
+		let entry = match entryOpt {
+			.Some(e) => e
+			.None => return EdgeResponse.Json(404, #"{"error":"lin-fn not found"}"#)
+		}
+		if req.body.Len() > entry.budget.maxInputBytes {
+			self.RecordResult(name, true, 0)
+			return EdgeResponse.Json(413, #"{"error":"lin-fn input exceeds maxInputBytes"}"#)
+		}
+
+		let t0 = time.NowNanos()
+		let handler = entry.versions[entry.activeIdx]
+		let ctx = FnContext{
+			request: req
+			budget: entry.budget
+			stepsUsed: box 0
+			startedNanos: t0
+		}
+		let resp = match handler(ctx) {
+			.Ok(r) => {
+				if r.body.Len() > entry.budget.maxOutputBytes {
+					let lat = (time.NowNanos() - t0) / 1000
+					self.RecordResult(name, true, lat)
+					return EdgeResponse.Json(500, #"{"error":"lin-fn output exceeds maxOutputBytes"}"#)
+				}
+				let out = r
+				out.headers.Set("X-Lin-Fn", name)
+				out.headers.Set("X-Lin-Fn-Version", entry.activeVersionStr)
+				let lat = (time.NowNanos() - t0) / 1000
+				self.RecordResult(name, false, lat)
+				out
+			}
+			.Err(e) => {
+				let lat = (time.NowNanos() - t0) / 1000
+				let isBudget = e.kind == .BudgetExceeded
+				self.RecordResult(name, isBudget, lat)
+				if isBudget {
+					EdgeResponse.Json(504, #"{"error":"lin-fn sandbox budget exceeded"}"#)
+				} else {
+					EdgeResponse.Json(500, #"{"error":"lin-fn execution error"}"#)
+				}
+			}
+		}
+		resp
+	}
+
+	fun RecordResult(self, name: String, budgetErr: Bool, latencyMicros: I64) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		if let .Some(e) = (*self.state).funcs.Get(name) {
+			var u = e
+			if !u.warmed {
+				u.warmed = true
+				u.coldStarts += 1
+			} else {
+				u.warmCalls += 1
+			}
+			if budgetErr {
+				u.budgetErrors += 1
+			}
+			u.lastLatencyMicros = latencyMicros
+			(*self.state).funcs.Set(name, u)
+		}
+	}
+
+	/// Returns a sorted snapshot of all registered functions for `/_edge/dashboard`.
+	pub fun ListStats(self) -> List[FnStats] {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let out: List[FnStats] = []
+		for k in (*self.state).funcs.Keys() {
+			if let .Some(e) = (*self.state).funcs.Get(k) {
+				out.Push(FnStats{
+					name: e.name
+					activeVersion: e.activeIdx + 1
+					coldStarts: e.coldStarts
+					warmCalls: e.warmCalls
+					budgetErrors: e.budgetErrors
+					lastLatencyMicros: e.lastLatencyMicros
+				})
+			}
+		}
+		out
+	}
+}

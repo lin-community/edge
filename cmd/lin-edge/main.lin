@@ -1,0 +1,156 @@
+//! Standalone single-binary CLI for `lin-edge`.
+//!
+//! Usage:
+//!   lin-edge [--listen 127.0.0.1:8080] [--static-dir /path] [--upstream 127.0.0.1:9001]
+//!            [--config lin-edge.toml] [--allow-loopback] [--acme-token TOK=AUTH]
+
+import lin_edge
+import std.fs
+import std.os
+import std.strings
+
+fun SplitHostPort(addr: String) -> ?struct(String, I64) {
+	match addr.LastIndexOf(":") {
+		.None => .None
+		.Some(idx) => {
+			let host = addr.Slice(0, idx)
+			let portStr = addr.Slice(idx + 1, addr.Len())
+			match I64.Parse(portStr) {
+				.Some(p) => if p >= 1 && p <= 65535 {
+					.Some(.(host, p))
+				} else {
+					.None
+				}
+				.None => .None
+			}
+		}
+	}
+}
+
+pub fun Main() -> I64 {
+	let args = os.Args()
+	var listenAddr = "127.0.0.1:8080"
+	var staticDir = ""
+	var upstreamAddr = ""
+	var configPath = ""
+	var allowLoopback = false
+	var acmeTok = ""
+	var acmeAuth = ""
+
+	var i: I64 = 1
+	for i < args.Len() {
+		let a = args[i]
+		if a == "--listen" && i + 1 < args.Len() {
+			listenAddr = args[i + 1]
+			i += 2
+		} else if a == "--static-dir" && i + 1 < args.Len() {
+			staticDir = args[i + 1]
+			i += 2
+		} else if a == "--upstream" && i + 1 < args.Len() {
+			upstreamAddr = args[i + 1]
+			i += 2
+		} else if a == "--config" && i + 1 < args.Len() {
+			configPath = args[i + 1]
+			i += 2
+		} else if a == "--allow-loopback" {
+			allowLoopback = true
+			i += 1
+		} else if a == "--acme-token" && i + 1 < args.Len() {
+			let kv = args[i + 1]
+			if let .Some(eq) = kv.IndexOf("=") {
+				acmeTok = kv.Slice(0, eq)
+				acmeAuth = kv.Slice(eq + 1, kv.Len())
+			}
+			i += 2
+		} else {
+			i += 1
+		}
+	}
+
+	let cfg = if configPath.Len() > 0 {
+		let txt = match fs.ReadText(configPath) {
+			.Ok(s) => s
+			.Err(e) => {
+				Println("lin-edge: read config failed: " + e.ToString())
+				return 1
+			}
+		}
+		match lin_edge.ParseEdgeConfigToml(txt) {
+			.Ok(c) => c
+			.Err(e) => {
+				Println("lin-edge: config error: " + e.ToString())
+				return 1
+			}
+		}
+	} else {
+		var c = lin_edge.EdgeConfig.Default()
+		c.listenAddr = listenAddr
+		c.staticDir = staticDir
+		c.allowLoopbackUpstreams = allowLoopback
+		c.rateLimitPerSec = 500_000
+		c
+	}
+
+	if upstreamAddr.Len() > 0 {
+		match SplitHostPort(upstreamAddr) {
+			.Some(hp) => {
+				cfg.upstreams.Push(lin_edge.UpstreamPoolConfig{
+					name: "origin"
+					policy: .WeightedRoundRobin
+					targets: [lin_edge.UpstreamTarget{ host: hp.0; port: hp.1; weight: 1 }]
+				})
+				cfg.routes.Push(lin_edge.RouteRule{
+					matchKind: .Prefix
+					pattern: "/api/"
+					target: .Upstream("origin")
+					cacheTtlSec: 30
+				})
+			}
+			.None => {
+				Println("lin-edge: invalid --upstream host:port: " + upstreamAddr)
+				return 1
+			}
+		}
+	}
+	if cfg.staticDir.Len() > 0 {
+		cfg.routes.Push(lin_edge.RouteRule{
+			matchKind: .Prefix
+			pattern: "/static/"
+			target: .Static
+			cacheTtlSec: 60
+		})
+	}
+
+	let engine = match lin_edge.EdgeEngine.New(cfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			Println("lin-edge: init failed: " + e.ToString())
+			return 1
+		}
+	}
+
+	// Register default `lin-fn` hello function (accessible at `/fn/hello`).
+	_ = engine.fns.Deploy("hello", lin_edge.WasmSandboxBudget.Default(), (ctx: lin_edge.FnContext) => {
+		try ctx.ConsumeFuel(10)
+		.Ok(lin_edge.EdgeResponse.Json(200, #"{"fn":"hello","engine":"lin-edge","status":"ok"}"#))
+	})
+
+	// Pre-install demo TLS 1.3 + TLCP cert profiles so dashboard displays active cert epoch.
+	_ = engine.certs.InstallOrSwap("edge.local", .Tls13, "sha256:tls13-demo-cert", "", 1900000000)
+	_ = engine.certs.InstallOrSwap("gm.edge.local", .TlcpDualCert, "sm3:sign-cert", "sm3:enc-cert", 1900000000)
+
+	if acmeTok.Len() > 0 && acmeAuth.Len() > 0 {
+		_ = engine.acme.Put(acmeTok, acmeAuth, 600_000, lin_edge.NowMillis())
+	}
+
+	let srv = match lin_edge.EdgeServer.Bind(engine, cfg.listenAddr) {
+		.Ok(s) => s
+		.Err(e) => {
+			Println("lin-edge: bind failed: " + e.ToString())
+			return 1
+		}
+	}
+	Println("lin-edge listening on http://" + cfg.listenAddr + " (port=" + (srv.Port() as I64).ToString() + ")")
+	srv.ServeLoop()
+	0
+}

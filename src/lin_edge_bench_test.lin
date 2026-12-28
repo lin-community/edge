@@ -1,0 +1,153 @@
+//! Formal `@Bench` benchmarks for `lin-edge` core hot paths:
+//! HTTP/1.1 anti-smuggling parser, route match, CDN Cache hit, gzip/brotli/zstd compression, and `lin-fn`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MakeCompressible4KB() -> List[U8] {
+	let sb = StringBuilder.WithCapacity(4096)
+	for sb.Len() < 4096 {
+		sb.Append(#"{"service":"lin-edge","cache":"HIT","tls":"TLS1.3+TLCP","msg":"pure-Lin high throughput edge proxy"}\#n"#)
+	}
+	let s = sb.Build()
+	let out = List[U8].WithCapacity(4096)
+	out.AppendSlice(s.Bytes()[0..4096])
+	out
+}
+
+@Bench
+pub fun BenchParseHttp1AntiSmuggling(b: ^testing.Bench) {
+	let raw = "GET /api/v1/catalog?page=1&limit=20 HTTP/1.1\r\nHost: edge.example.com\r\nUser-Agent: curl/8.7\r\nAccept-Encoding: zstd, br, gzip\r\nConnection: keep-alive\r\n\r\n"
+	let sl = raw.Bytes()
+	b.SetBytes(sl.Len())
+	b.Iter { =>
+		let n = match ParseHttp1Request(sl, DEFAULT_MAX_BODY_BYTES, "127.0.0.1") {
+			.Ok(.Some(p)) => p.consumedBytes
+			_ => 0
+		}
+		b.Keep(n)
+	}
+}
+
+@Bench
+pub fun BenchRouteMatch(b: ^testing.Bench) {
+	let rules: List[RouteRule] = [
+		RouteRule{
+			matchKind: .Exact
+			pattern: "/healthz"
+			target: .Static
+			cacheTtlSec: 0
+		},
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/api/v1/users"
+			target: .Upstream("users")
+			cacheTtlSec: 10
+		},
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/api/v1/orders"
+			target: .Upstream("orders")
+			cacheTtlSec: 10
+		},
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/api/"
+			target: .Upstream("api")
+			cacheTtlSec: 30
+		},
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/static/"
+			target: .Static
+			cacheTtlSec: 60
+		},
+		RouteRule{
+			matchKind: .Wildcard
+			pattern: "/*.wasm"
+			target: .Static
+			cacheTtlSec: 300
+		},
+	]
+	let rt = RouteTable.Build(rules)
+	b.Iter { =>
+		let hit = match rt.Match("/api/v1/orders/12345") {
+			.Some(r) => r.cacheTtlSec
+			.None => 0
+		}
+		b.Keep(hit)
+	}
+}
+
+@Bench
+pub fun BenchCdnCacheHit4KB(b: ^testing.Bench) {
+	let cache = match CdnCache.New(1_048_576) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+	let payload = MakeCompressible4KB()
+	let now = NowMillis()
+	cache.Put("static:app.json", 200, "application/json", payload, 300, now)
+	b.SetBytes(4096)
+	b.Iter { =>
+		let n = match cache.Get("static:app.json", now) {
+			.Some(e) => e.body.Len()
+			.None => 0
+		}
+		b.Keep(n)
+	}
+}
+
+@Bench
+pub fun BenchCompressGzip4KB(b: ^testing.Bench) {
+	let payload = MakeCompressible4KB()
+	b.SetBytes(4096)
+	b.Iter { =>
+		let n = match CompressBytes(.Gzip, payload) {
+			.Ok(out) => out.Len()
+			.Err(_) => 0
+		}
+		b.Keep(n)
+	}
+}
+
+@Bench
+pub fun BenchCompressBrotli4KB(b: ^testing.Bench) {
+	let payload = MakeCompressible4KB()
+	b.SetBytes(4096)
+	b.Iter { =>
+		let n = match CompressBytes(.Brotli, payload) {
+			.Ok(out) => out.Len()
+			.Err(_) => 0
+		}
+		b.Keep(n)
+	}
+}
+
+@Bench
+pub fun BenchCompressZstd4KB(b: ^testing.Bench) {
+	let payload = MakeCompressible4KB()
+	b.SetBytes(4096)
+	b.Iter { =>
+		let n = match CompressBytes(.Zstd, payload) {
+			.Ok(out) => out.Len()
+			.Err(_) => 0
+		}
+		b.Keep(n)
+	}
+}
+
+@Bench
+pub fun BenchLinFnInvoke(b: ^testing.Bench) {
+	let fns = FnRuntime.New()
+	_ = fns.Deploy("hello", WasmSandboxBudget.Default(), (ctx: FnContext) => {
+		try ctx.ConsumeFuel(5)
+		.Ok(EdgeResponse.Json(200, #"{"ok":true}"#))
+	})
+	let req = EdgeRequest.Simple("GET", "/fn/hello")
+	b.Iter { =>
+		let r = fns.Invoke("hello", req)
+		b.Keep(r.status)
+	}
+}

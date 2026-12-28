@@ -1,0 +1,225 @@
+//! Multi-algorithm HTTP content-encoding negotiation (`zstd`, `br`, `gzip`) powered by
+//! pure-Lin `zstd-pure`, `brotli`, and `gzip`.
+
+import brotli
+import gzip
+import std.strings
+import zstd_pure
+
+/// Negotiated compression algorithm.
+pub enum ContentEncoding {
+	Identity
+	Gzip
+	Brotli
+	Zstd
+}
+
+def ContentEncoding: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Identity => "identity"
+			.Gzip => "gzip"
+			.Brotli => "br"
+			.Zstd => "zstd"
+		}
+	}
+}
+
+fun ParseQPermille(params: String) -> I64 {
+	let p = params.Trim().ToAsciiLower()
+	if !p.StartsWith("q=") {
+		return 1000
+	}
+	let q = p.Slice(2, p.Len()).Trim()
+	if q == "0" || q == "0.0" || q == "0.00" || q == "0.000" {
+		return 0
+	}
+	if q == "1" || q == "1.0" || q == "1.00" || q == "1.000" {
+		return 1000
+	}
+	if q.StartsWith("0.") {
+		let frac = q.Slice(2, q.Len())
+		var acc: I64 = 0
+		var scale: I64 = 100
+		var i: I64 = 0
+		for i < frac.Len() && scale >= 1 {
+			let b = frac.ByteAt(i)
+			if b < b'0' || b > b'9' {
+				break
+			}
+			acc += (b - b'0') as I64 * scale
+			scale /= 10
+			i += 1
+		}
+		return acc
+	}
+	1000
+}
+
+/// Parses an HTTP `Accept-Encoding` header with `q`-weights and selects the best encoding
+/// (`zstd` > `br` > `gzip` on equal `q`, respecting `q=0` exclusions).
+pub fun NegotiateEncoding(acceptEncoding: String) -> ContentEncoding {
+	if acceptEncoding.Len() == 0 {
+		return .Identity
+	}
+	// Zero-alloc fast paths for common headers.
+	if acceptEncoding == "gzip" {
+		return .Gzip
+	}
+	if acceptEncoding == "br" {
+		return .Brotli
+	}
+	if acceptEncoding == "zstd" {
+		return .Zstd
+	}
+	let lower = acceptEncoding.ToAsciiLower()
+	let parts = lower.Split(",")
+	var qZstd: I64 = -1
+	var qBr: I64 = -1
+	var qGzip: I64 = -1
+	var qStar: I64 = -1
+
+	var i: I64 = 0
+	for i < parts.Len() {
+		let item = parts[i].Trim()
+		var name = item
+		var q: I64 = 1000
+		if let .Some(semi) = item.IndexOf(";") {
+			name = item.Slice(0, semi).Trim()
+			q = ParseQPermille(item.Slice(semi + 1, item.Len()))
+		}
+		if name == "zstd" {
+			qZstd = q
+		} else if name == "br" {
+			qBr = q
+		} else if name == "gzip" || name == "x-gzip" {
+			qGzip = q
+		} else if name == "*" {
+			qStar = q
+		}
+		i += 1
+	}
+
+	let effZ = if qZstd >= 0 {
+		qZstd
+	} else if qStar > 0 {
+		qStar
+	} else {
+		0
+	}
+	let effB = if qBr >= 0 {
+		qBr
+	} else if qStar > 0 {
+		qStar
+	} else {
+		0
+	}
+	let effG = if qGzip >= 0 {
+		qGzip
+	} else if qStar > 0 {
+		qStar
+	} else {
+		0
+	}
+
+	var best: ContentEncoding = .Identity
+	var bestQ: I64 = 0
+	if effG > bestQ {
+		best = .Gzip
+		bestQ = effG
+	}
+	if effB >= bestQ && effB > 0 {
+		best = .Brotli
+		bestQ = effB
+	}
+	if effZ >= bestQ && effZ > 0 {
+		best = .Zstd
+		bestQ = effZ
+	}
+	best
+}
+
+/// Returns `true` if `contentType` is already compressed and should skip re-compression.
+pub fun IsAlreadyCompressedMime(contentType: String) -> Bool {
+	let ct = contentType.ToAsciiLower()
+	ct.StartsWith("image/png") || ct.StartsWith("image/jpeg") || ct.StartsWith("image/webp") ||
+		ct.StartsWith("video/") || ct.StartsWith("audio/") || ct.StartsWith("application/gzip") ||
+		ct.StartsWith("application/zstd") || ct.StartsWith("application/zip") ||
+		ct.StartsWith("application/br")
+}
+
+/// Compresses `raw` using the chosen `ContentEncoding` (`zstd`, `br`, or `gzip`).
+pub fun CompressBytes(enc: ContentEncoding, raw: List[U8]) -> List[U8] ! EdgeError {
+	match enc {
+		.Identity => .Ok(raw)
+		.Gzip => .Ok(gzip.GzipCompress(raw))
+		.Zstd => .Ok(zstd_pure.Compress(raw))
+		.Brotli => {
+			match brotli.Compress(raw.AsSlice()) {
+				.Ok(out) => .Ok(out)
+				.Err(e) => .Err(EdgeError.New(.Io, "brotli compress failed: " + e.ToString()))
+			}
+		}
+	}
+}
+
+/// Decompresses `data` using the given `ContentEncoding` with a hard `maxOutputBytes` anti-bomb limit.
+pub fun DecompressBytesChecked(enc: ContentEncoding, data: List[U8], maxOutputBytes: I64) -> List[U8] ! EdgeError {
+	match enc {
+		.Identity => .Ok(data)
+		.Gzip => {
+			match gzip.GzipDecompressWithLimit(data, maxOutputBytes) {
+				.Ok(out) => .Ok(out)
+				.Err(e) => .Err(EdgeError.New(.Io, "gzip decompress failed: " + e.ToString()))
+			}
+		}
+		.Zstd => {
+			match zstd_pure.DecompressWithLimit(data, maxOutputBytes) {
+				.Ok(out) => .Ok(out)
+				.Err(e) => .Err(EdgeError.New(.Io, "zstd decompress failed: " + e.ToString()))
+			}
+		}
+		.Brotli => {
+			match brotli.DecompressWithLimit(data.AsSlice(), maxOutputBytes) {
+				.Ok(out) => .Ok(out)
+				.Err(e) => .Err(EdgeError.New(.Io, "brotli decompress failed: " + e.ToString()))
+			}
+		}
+	}
+}
+
+/// Applies content-encoding negotiation to `resp` when body >= `minBytes` and compression saves space.
+pub fun MaybeCompressResponse(resp: EdgeResponse, acceptEncoding: String, minBytes: I64) -> EdgeResponse {
+	if resp.status == 204 || resp.status == 304 || resp.status == 206 {
+		return resp
+	}
+	if resp.body.Len() < minBytes || resp.headers.Has("Content-Encoding") {
+		return resp
+	}
+	let ct = resp.headers.GetOr("Content-Type", "")
+	if IsAlreadyCompressedMime(ct) {
+		return resp
+	}
+	let enc = NegotiateEncoding(acceptEncoding)
+	if enc == .Identity {
+		return resp
+	}
+	match CompressBytes(enc, resp.body) {
+		.Ok(compressed) => {
+			if compressed.Len() >= resp.body.Len() {
+				return resp
+			}
+			var out = resp
+			out.body = compressed
+			out.headers.Set("Content-Encoding", enc.ToString())
+			let vary = out.headers.GetOr("Vary", "")
+			if vary.Len() == 0 {
+				out.headers.Set("Vary", "Accept-Encoding")
+			} else if !vary.ToAsciiLower().Contains("accept-encoding") {
+				out.headers.Set("Vary", vary + ", Accept-Encoding")
+			}
+			out
+		}
+		.Err(_) => resp
+	}
+}

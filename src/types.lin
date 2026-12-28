@@ -1,0 +1,294 @@
+//! Shared HTTP/1.1 request/response types, structured errors, portable lock, and MIME/ASCII helpers.
+
+import std.strings
+
+/// Structured error categories for `lin-edge`.
+pub enum EdgeErrorKind {
+	BadRequest
+	SmugglingBlocked
+	PathTraversalBlocked
+	SsrfBlocked
+	PayloadTooLarge
+	ConfigError
+	UpstreamError
+	CacheError
+	BudgetExceeded
+	NotFound
+	Io
+}
+
+def EdgeErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.BadRequest => "bad_request"
+			.SmugglingBlocked => "smuggling_blocked"
+			.PathTraversalBlocked => "path_traversal_blocked"
+			.SsrfBlocked => "ssrf_blocked"
+			.PayloadTooLarge => "payload_too_large"
+			.ConfigError => "config_error"
+			.UpstreamError => "upstream_error"
+			.CacheError => "cache_error"
+			.BudgetExceeded => "budget_exceeded"
+			.NotFound => "not_found"
+			.Io => "io"
+		}
+	}
+}
+
+/// Structured error returned by `lin-edge` parsers, guards, and runtime subsystems.
+pub struct EdgeError {
+	pub kind: EdgeErrorKind
+	pub message: String
+}
+
+def EdgeError {
+	pub fun New(kind: EdgeErrorKind, message: String) -> EdgeError {
+		EdgeError{ kind: kind; message: message }
+	}
+}
+
+def EdgeError: ToString {
+	pub fun ToString(self) -> String {
+		"lin-edge: " + self.kind.ToString() + ": " + self.message
+	}
+}
+
+/// Parsed HTTP/1.1 request passed through routing, CDN cache, proxy, and `lin-fn`.
+pub struct EdgeRequest {
+	pub method: String
+	pub target: String
+	pub path: String
+	pub query: String
+	pub version: String
+	pub headers: Map[String, String]
+	pub body: List[U8]
+	pub keepAlive: Bool
+	pub clientIp: String
+}
+
+def EdgeRequest {
+	/// Constructs a minimal GET request (handy for unit tests and in-process embedding).
+	pub fun Simple(method: String, path: String) -> EdgeRequest {
+		var cleanPath = path
+		var query = ""
+		if let .Some(qIdx) = path.IndexOf("?") {
+			cleanPath = path.Slice(0, qIdx)
+			query = path.Slice(qIdx + 1, path.Len())
+		}
+		EdgeRequest{
+			method: method
+			target: path
+			path: cleanPath
+			query: query
+			version: "HTTP/1.1"
+			headers: [:]
+			body: []
+			keepAlive: true
+			clientIp: "127.0.0.1"
+		}
+	}
+
+	/// Looks up a request header using lowercase normalized key.
+	pub fun Header(self, lowerName: String) -> String {
+		self.headers.GetOr(lowerName, "")
+	}
+}
+
+/// HTTP/1.1 response emitted by `lin-edge` handlers, CDN cache, static server, or reverse proxy.
+pub struct EdgeResponse {
+	pub status: I64
+	pub reason: String
+	pub headers: Map[String, String]
+	pub body: List[U8]
+}
+
+def EdgeResponse {
+	pub fun New(status: I64, contentType: String, body: List[U8]) -> EdgeResponse {
+		let h: Map[String, String] = [:]
+		if contentType.Len() > 0 {
+			h.Set("Content-Type", contentType)
+		}
+		h.Set("X-Content-Type-Options", "nosniff")
+		EdgeResponse{
+			status: status
+			reason: HttpReasonPhrase(status)
+			headers: h
+			body: body
+		}
+	}
+
+	pub fun Text(status: I64, text: String) -> EdgeResponse {
+		let b = List[U8].WithCapacity(text.Len())
+		b.AppendSlice(text.Bytes())
+		EdgeResponse.New(status, "text/plain; charset=utf-8", b)
+	}
+
+	pub fun Html(status: I64, html: String) -> EdgeResponse {
+		let b = List[U8].WithCapacity(html.Len())
+		b.AppendSlice(html.Bytes())
+		EdgeResponse.New(status, "text/html; charset=utf-8", b)
+	}
+
+	pub fun Json(status: I64, rawJson: String) -> EdgeResponse {
+		let b = List[U8].WithCapacity(rawJson.Len())
+		b.AppendSlice(rawJson.Bytes())
+		EdgeResponse.New(status, "application/json; charset=utf-8", b)
+	}
+
+	pub fun Empty(status: I64) -> EdgeResponse {
+		let h: Map[String, String] = [:]
+		h.Set("X-Content-Type-Options", "nosniff")
+		EdgeResponse{
+			status: status
+			reason: HttpReasonPhrase(status)
+			headers: h
+			body: []
+		}
+	}
+}
+
+/// Maps standard HTTP status codes to RFC 9110 reason phrases.
+pub fun HttpReasonPhrase(status: I64) -> String {
+	match status {
+		200 => "OK"
+		201 => "Created"
+		204 => "No Content"
+		206 => "Partial Content"
+		301 => "Moved Permanently"
+		302 => "Found"
+		304 => "Not Modified"
+		307 => "Temporary Redirect"
+		308 => "Permanent Redirect"
+		400 => "Bad Request"
+		401 => "Unauthorized"
+		403 => "Forbidden"
+		404 => "Not Found"
+		405 => "Method Not Allowed"
+		413 => "Payload Too Large"
+		416 => "Range Not Satisfiable"
+		429 => "Too Many Requests"
+		500 => "Internal Server Error"
+		502 => "Bad Gateway"
+		503 => "Service Unavailable"
+		504 => "Gateway Timeout"
+		_ => "Status"
+	}
+}
+
+/// Maps common file extensions to MIME types for static asset serving.
+pub fun GuessMimeType(path: String) -> String {
+	let lower = path.ToAsciiLower()
+	if lower.EndsWith(".html") || lower.EndsWith(".htm") {
+		return "text/html; charset=utf-8"
+	}
+	if lower.EndsWith(".css") {
+		return "text/css; charset=utf-8"
+	}
+	if lower.EndsWith(".js") || lower.EndsWith(".mjs") {
+		return "application/javascript; charset=utf-8"
+	}
+	if lower.EndsWith(".json") {
+		return "application/json; charset=utf-8"
+	}
+	if lower.EndsWith(".txt") || lower.EndsWith(".md") {
+		return "text/plain; charset=utf-8"
+	}
+	if lower.EndsWith(".svg") {
+		return "image/svg+xml"
+	}
+	if lower.EndsWith(".png") {
+		return "image/png"
+	}
+	if lower.EndsWith(".jpg") || lower.EndsWith(".jpeg") {
+		return "image/jpeg"
+	}
+	if lower.EndsWith(".wasm") {
+		return "application/wasm"
+	}
+	"application/octet-stream"
+}
+
+/// Serializes an `EdgeResponse` into HTTP/1.1 wire bytes inside `dst`.
+pub fun SerializeHttp1ResponseInto(dst: List[U8], resp: EdgeResponse, keepAlive: Bool, headOnly: Bool) {
+	let sb = StringBuilder.WithCapacity(256)
+	sb.Append("HTTP/1.1 ")
+	sb.Append(resp.status.ToString())
+	sb.Append(" ")
+	sb.Append(resp.reason)
+	sb.Append("\r\n")
+
+	var hasConn = false
+	var hasLen = false
+	for k in resp.headers.Keys() {
+		let lk = k.ToAsciiLower()
+		if lk == "content-length" {
+			hasLen = true
+		} else if lk == "connection" {
+			hasConn = true
+		}
+		sb.Append(k)
+		sb.Append(": ")
+		sb.Append(resp.headers.GetOr(k, ""))
+		sb.Append("\r\n")
+	}
+	if !hasLen && resp.status != 204 && resp.status != 304 {
+		sb.Append("Content-Length: ")
+		sb.Append(resp.body.Len().ToString())
+		sb.Append("\r\n")
+	}
+	if !hasConn {
+		if keepAlive {
+			sb.Append("Connection: keep-alive\r\n")
+		} else {
+			sb.Append("Connection: close\r\n")
+		}
+	}
+	sb.Append("\r\n")
+	let headStr = sb.Build()
+	dst.Reserve(headStr.Len() + (if headOnly { 0 } else { resp.body.Len() }))
+	dst.AppendSlice(headStr.Bytes())
+	if !headOnly && resp.status != 204 && resp.status != 304 && resp.body.Len() > 0 {
+		dst.AppendSlice(resp.body.AsSlice())
+	}
+}
+
+/// Portable mutex wrapper (`Channel[Bool](1)` on `HAS_THREADS`, no-op single-thread).
+@When(BuildTarget.HAS_THREADS)
+pub struct EdgeLock {
+	ch: Channel[Bool]
+}
+
+@When(BuildTarget.HAS_THREADS)
+def EdgeLock {
+	pub fun New() -> EdgeLock {
+		let ch: Channel[Bool] = Channel[Bool].New(1)
+		_ = ch.TrySend(true)
+		EdgeLock{ ch: ch }
+	}
+
+	pub fun Lock(self) {
+		let ch = self.ch
+		_ = <-ch
+	}
+
+	pub fun Unlock(self) {
+		let ch = self.ch
+		_ = ch.TrySend(true)
+	}
+}
+
+@When(!BuildTarget.HAS_THREADS)
+pub struct EdgeLock {
+	dummy: Bool
+}
+
+@When(!BuildTarget.HAS_THREADS)
+def EdgeLock {
+	pub fun New() -> EdgeLock {
+		EdgeLock{ dummy: false }
+	}
+
+	pub fun Lock(self) {}
+
+	pub fun Unlock(self) {}
+}

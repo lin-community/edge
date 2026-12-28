@@ -1,0 +1,450 @@
+//! Unified `EdgeEngine` request pipeline and real multi-coroutine HTTP/1.1 Keep-Alive `EdgeServer`
+//! built directly on `std.net.TcpListener` + `spawn`.
+
+import core.atomic
+import loom_ui
+import resilience
+import std.fs
+import std.net
+import std.strings
+import std.time
+
+/// Maximum Keep-Alive requests handled sequentially on a single TCP connection.
+pub const MAX_KEEPALIVE_REQUESTS: I64 = 1000
+
+/// Unified embeddable edge engine uniting routing, security, CDN cache, Singleflight,
+/// compression, ACME/TLS/TLCP, `lin-fn`, `loom-ui` dashboard, and Prometheus metrics.
+pub struct EdgeEngine {
+	pub configStore: ConfigStore
+	pub routes: RouteTable
+	pub pools: Map[String, UpstreamPool]
+	pub cache: CdnCache
+	pub singleflight: SingleflightGroup
+	pub acme: AcmeChallengeStore
+	pub certs: CertManager
+	pub fns: FnRuntime
+	pub limiter: resilience.KeyedLimiter
+	pub metrics: EdgeMetrics
+}
+
+def EdgeEngine {
+	/// Constructs a validated `EdgeEngine` from `cfg`.
+	pub fun New(cfg: EdgeConfig) -> EdgeEngine ! EdgeError {
+		try cfg.Validate()
+		let store = try ConfigStore.New(cfg)
+		let rt = RouteTable.Build(cfg.routes)
+		let pools: Map[String, UpstreamPool] = [:]
+		var i: I64 = 0
+		for i < cfg.upstreams.Len() {
+			let pc = cfg.upstreams[i]
+			let pool = try UpstreamPool.New(
+				pc,
+				cfg.allowLoopbackUpstreams,
+				cfg.breakerFailureThreshold,
+				cfg.breakerOpenDurationMs,
+			)
+			pools.Set(pc.name, pool)
+			i += 1
+		}
+		let cache = try CdnCache.New(cfg.cacheMaxBytes)
+		let limiter = match resilience.KeyedLimiter.New(cfg.rateLimitPerSec, 1000, cfg.rateLimitMaxKeys) {
+			.Ok(l) => l
+			.Err(e) => return .Err(EdgeError.New(.ConfigError, e.ToString()))
+		}
+		let metrics = try EdgeMetrics.New()
+		.Ok(EdgeEngine{
+			configStore: store
+			routes: rt
+			pools: pools
+			cache: cache
+			singleflight: SingleflightGroup.New()
+			acme: AcmeChallengeStore.New(256)
+			certs: CertManager.New()
+			fns: FnRuntime.New()
+			limiter: limiter
+			metrics: metrics
+		})
+	}
+
+	/// Processes a single parsed `EdgeRequest` through all edge control-plane & data-plane stages.
+	pub fun HandleRequest(self, req: EdgeRequest) -> EdgeResponse {
+		let cfg = self.configStore.Current()
+		self.metrics.requestsTotal.Inc()
+
+		// 1. Built-in health, ACME HTTP-01, Prometheus /metrics, and loom-ui /_edge/dashboard.
+		if req.path == "/healthz" {
+			return EdgeResponse.Json(200, #"{"status":"ok","service":"lin-edge"}"#)
+		}
+		if req.path.StartsWith("/.well-known/acme-challenge/") {
+			let token = req.path.Slice(28, req.path.Len())
+			if !IsValidAcmeToken(token) {
+				self.metrics.blockedTotal.Inc()
+				return EdgeResponse.Text(400, "invalid acme challenge token")
+			}
+			return match self.acme.Get(token, NowMillis()) {
+				.Some(keyAuth) => EdgeResponse.Text(200, keyAuth)
+				.None => EdgeResponse.Text(404, "acme challenge not found")
+			}
+		}
+		if req.path == "/metrics" {
+			self.metrics.activeCertEpoch.Set(self.certs.Epoch() as F64)
+			return EdgeResponse.Text(200, self.metrics.RenderText())
+		}
+		if req.path == "/_edge/dashboard" {
+			let theme: loom_ui.ThemeMode = if req.query.Contains("theme=light") {
+				.Light
+			} else {
+				.Dark
+			}
+			let allUpstreams: List[UpstreamNodeStats] = []
+			for k in self.pools.Keys() {
+				if let .Some(p) = self.pools.Get(k) {
+					let list = p.Stats()
+					var ui: I64 = 0
+					for ui < list.Len() {
+						allUpstreams.Push(list[ui])
+						ui += 1
+					}
+				}
+			}
+			let html = RenderEdgeDashboardHtml(
+				theme,
+				self.configStore.Epoch(),
+				self.certs.Epoch(),
+				self.cache.Stats(),
+				allUpstreams,
+				self.fns.ListStats(),
+			)
+			let resp = EdgeResponse.Html(200, html)
+			return MaybeCompressResponse(resp, req.Header("accept-encoding"), cfg.compressMinBytes)
+		}
+
+		// 2. Bounded per-client rate limiting (resilience.KeyedLimiter).
+		if !self.limiter.AllowAt(req.clientIp, resilience.MonotonicNowMs()) {
+			self.metrics.blockedTotal.Inc()
+			let r429 = EdgeResponse.Json(429, #"{"error":"rate limit exceeded"}"#)
+			r429.headers.Set("Retry-After", "1")
+			return r429
+		}
+
+		// 3. Built-in `/fn/<name>` shortcut for registered `lin-fn` serverless functions.
+		if req.path.StartsWith("/fn/") {
+			let fnName = req.path.Slice(4, req.path.Len())
+			self.metrics.fnCallsTotal.Inc()
+			let fnResp = self.fns.Invoke(fnName, req)
+			return MaybeCompressResponse(fnResp, req.Header("accept-encoding"), cfg.compressMinBytes)
+		}
+
+		// 4. Route table dispatch (Exact -> Longest Prefix -> Wildcard).
+		let ruleOpt = self.routes.Match(req.path)
+		let resp = match ruleOpt {
+			.Some(rule) => {
+				match rule.target {
+					.Static => self.ServeStatic(req, cfg, rule.cacheTtlSec)
+					.Function(fnName) => {
+						self.metrics.fnCallsTotal.Inc()
+						self.fns.Invoke(fnName, req)
+					}
+					.Redirect(code, loc) => {
+						let rr = EdgeResponse.Empty(code)
+						rr.headers.Set("Location", loc)
+						rr
+					}
+					.Upstream(poolName) => self.ServeUpstreamCached(req, cfg, poolName, rule.cacheTtlSec)
+				}
+			}
+			.None => {
+				if cfg.staticDir.Len() > 0 {
+					self.ServeStatic(req, cfg, cfg.cacheDefaultTtlSec)
+				} else {
+					EdgeResponse.Json(404, #"{"error":"route not found"}"#)
+				}
+			}
+		}
+		MaybeCompressResponse(resp, req.Header("accept-encoding"), cfg.compressMinBytes)
+	}
+
+	fun ServeStatic(self, req: EdgeRequest, cfg: EdgeConfig, cacheTtlSec: I64) -> EdgeResponse {
+		if req.method != "GET" && req.method != "HEAD" {
+			return EdgeResponse.Text(405, "method not allowed")
+		}
+		let cleanRel = match SanitizeStaticPath(req.path) {
+			.Ok(p) => p
+			.Err(_) => {
+				self.metrics.blockedTotal.Inc()
+				return EdgeResponse.Text(403, "forbidden path")
+			}
+		}
+		let cacheKey = "static:" + cleanRel
+		let nowMs = NowMillis()
+		if let .Some(hit) = self.cache.Get(cacheKey, nowMs) {
+			self.metrics.cacheHitsTotal.Inc()
+			return BuildCachedHttpResponse(hit, req, "HIT")
+		}
+		self.metrics.cacheMissesTotal.Inc()
+		if cfg.staticDir.Len() == 0 {
+			return EdgeResponse.Text(404, "static directory not configured")
+		}
+		let fullPath = cfg.staticDir + "/" + cleanRel
+		let rawBytes = match ReadStaticFile(fullPath) {
+			.Ok(b) => b
+			.Err(_) => return EdgeResponse.Text(404, "not found")
+		}
+		let mime = GuessMimeType(cleanRel)
+		let ttl = if cacheTtlSec > 0 {
+			cacheTtlSec
+		} else {
+			cfg.cacheDefaultTtlSec
+		}
+		self.cache.Put(cacheKey, 200, mime, rawBytes, ttl, nowMs)
+		let etag = ComputeWeakEtag(rawBytes.AsSlice())
+		let entry = CachedEntry{
+			status: 200
+			contentType: mime
+			etag: etag
+			body: rawBytes
+			expiresAtMs: nowMs + ttl * 1000
+			lastAccessTick: 0
+			l2PageId: -1
+			l2Crc32c: 0u32
+		}
+		BuildCachedHttpResponse(entry, req, "MISS")
+	}
+
+	fun ServeUpstreamCached(
+		self,
+		req: EdgeRequest,
+		cfg: EdgeConfig,
+		poolName: String,
+		cacheTtlSec: I64,
+	) -> EdgeResponse {
+		let pool = match self.pools.Get(poolName) {
+			.Some(p) => p
+			.None => return EdgeResponse.Text(502, "unknown upstream pool")
+		}
+		let reqCc = req.Header("cache-control")
+		let canCache = (req.method == "GET" || req.method == "HEAD") && cacheTtlSec > 0 &&
+			ParseCacheControlTtl(reqCc, cacheTtlSec) >= 0
+
+		if !canCache {
+			return match ForwardRequestPlatform(pool, req, cfg.maxBodyBytes) {
+				.Ok(r) => {
+					let out = r
+					out.headers.Set("X-Cache", "BYPASS")
+					out
+				}
+				.Err(_) => EdgeResponse.Text(502, "bad gateway")
+			}
+		}
+
+		let cacheKey = "up:" + poolName + ":" + req.target
+		let nowMs = NowMillis()
+		if let .Some(hit) = self.cache.Get(cacheKey, nowMs) {
+			self.metrics.cacheHitsTotal.Inc()
+			return BuildCachedHttpResponse(hit, req, "HIT")
+		}
+		self.metrics.cacheMissesTotal.Inc()
+
+		// Coalesce concurrent identical cache misses via SingleflightGroup!
+		let originResp = self.singleflight.Do(cacheKey) { =>
+			match ForwardRequestPlatform(pool, req, cfg.maxBodyBytes) {
+				.Ok(r) => {
+					let respCc = r.headers.GetOr("Cache-Control", r.headers.GetOr("cache-control", ""))
+					let effTtl = ParseCacheControlTtl(respCc, cacheTtlSec)
+					if r.status == 200 && effTtl > 0 {
+						let ct = r.headers.GetOr(
+							"Content-Type",
+							r.headers.GetOr("content-type", "application/octet-stream"),
+						)
+						self.cache.Put(cacheKey, r.status, ct, r.body, effTtl, NowMillis())
+					}
+					let out = r
+					out.headers.Set("X-Cache", "MISS")
+					out
+				}
+				.Err(_) => EdgeResponse.Text(502, "bad gateway")
+			}
+		}
+		originResp
+	}
+}
+
+@When(BuildTarget.HAS_FS)
+fun ReadStaticFile(path: String) -> List[U8] ! EdgeError {
+	match fs.ReadBytes(path) {
+		.Ok(b) => .Ok(b)
+		.Err(e) => .Err(EdgeError.New(.NotFound, e.ToString()))
+	}
+}
+
+@When(!BuildTarget.HAS_FS)
+fun ReadStaticFile(path: String) -> List[U8] ! EdgeError {
+	_ = path
+	.Err(EdgeError.New(.NotFound, "filesystem unavailable on target"))
+}
+
+@When(BuildTarget.HAS_NET)
+fun ForwardRequestPlatform(pool: UpstreamPool, req: EdgeRequest, maxBytes: I64) -> EdgeResponse ! EdgeError {
+	ForwardToUpstreamPool(pool, req, maxBytes)
+}
+
+@When(!BuildTarget.HAS_NET)
+fun ForwardRequestPlatform(pool: UpstreamPool, req: EdgeRequest, maxBytes: I64) -> EdgeResponse ! EdgeError {
+	_ = pool
+	_ = req
+	_ = maxBytes
+	.Err(EdgeError.New(.UpstreamError, "network unavailable on target"))
+}
+
+/// Real multi-coroutine HTTP/1.1 Keep-Alive server built directly on `std.net.TcpListener` + `spawn`.
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub struct EdgeServer {
+	engine: EdgeEngine
+	listener: net.TcpListener
+	boundPort: U16
+	stopped: ^atomic.Bool
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+def EdgeServer {
+	/// Binds `listenAddr` (e.g. `"127.0.0.1:0"` or `"127.0.0.1:8080"`) and prepares to serve.
+	pub fun Bind(engine: EdgeEngine, listenAddr: String) -> EdgeServer ! EdgeError {
+		let addr = match net.SocketAddr.Parse(listenAddr) {
+			.Some(a) => a
+			.None => return .Err(EdgeError.New(.ConfigError, "invalid listenAddr: " + listenAddr))
+		}
+		let ln = match net.TcpListener.Listen(addr) {
+			.Ok(l) => l
+			.Err(e) => return .Err(EdgeError.New(.Io, "listen failed: " + e.ToString()))
+		}
+		let port = ln.Port()
+		.Ok(EdgeServer{
+			engine: engine
+			listener: ln
+			boundPort: port
+			stopped: box atomic.Bool.New(false)
+		})
+	}
+
+	pub fun Port(self) -> U16 {
+		self.boundPort
+	}
+
+	/// Starts the background accept loop (returns immediately; stop via `Shutdown()`).
+	pub fun StartBackground(self) {
+		let srv = self
+		_ = spawn { srv.ServeLoop() }
+	}
+
+	/// Runs the blocking accept loop until `Shutdown()` is called.
+	pub fun ServeLoop(self) {
+		let ln = self.listener
+		for !(*self.stopped).Load() {
+			match ln.Accept() {
+				.Ok(stream) => {
+					if (*self.stopped).Load() {
+						var s = stream
+						s.Close()
+						break
+					}
+					let eng = self.engine
+					_ = spawn { HandleTcpConnection(eng, stream) }
+				}
+				.Err(_) => {
+					if (*self.stopped).Load() {
+						break
+					}
+					time.SleepMillis(2)
+				}
+			}
+		}
+	}
+
+	/// Signals graceful shutdown and unblocks `Accept()`.
+	pub fun Shutdown(self) {
+		(*self.stopped).Store(true)
+		var ln = self.listener
+		ln.Close()
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun WriteAllTcp(var stream: net.TcpStream, data: Slice[U8]) -> Bool {
+	var pos: I64 = 0
+	let n = data.Len()
+	for pos < n {
+		match stream.Write(data[pos..n]) {
+			.Ok(w) => {
+				if w <= 0 {
+					return false
+				}
+				pos += w
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun HandleTcpConnection(engine: EdgeEngine, stream0: net.TcpStream) {
+	var stream = stream0
+	defer stream.Close()
+	stream.SetReadTimeout(time.Duration.FromMillis(10000))
+	stream.SetWriteTimeout(time.Duration.FromMillis(10000))
+
+	let maxBody = engine.configStore.Current().maxBodyBytes
+	let rxBuf = List[U8].WithCapacity(4096)
+	let txBuf = List[U8].WithCapacity(4096)
+	var handled: I64 = 0
+
+	for handled < MAX_KEEPALIVE_REQUESTS {
+		// Try parsing buffered bytes first (pipelined/keep-alive requests).
+		let parsedOpt = match ParseHttp1Request(rxBuf.AsSlice(), maxBody, "127.0.0.1") {
+			.Ok(opt) => opt
+			.Err(e) => {
+				engine.metrics.blockedTotal.Inc()
+				let code = if e.kind == .PayloadTooLarge { 413 } else { 400 }
+				txBuf.Clear()
+				SerializeHttp1ResponseInto(txBuf, EdgeResponse.Text(code, e.message), false, false)
+				_ = WriteAllTcp(var stream, txBuf.AsSlice())
+				return
+			}
+		}
+		match parsedOpt {
+			.Some(parsed) => {
+				// Consume parsed prefix from rxBuf.
+				let rem = rxBuf.Len() - parsed.consumedBytes
+				if rem <= 0 {
+					rxBuf.Clear()
+				} else {
+					let next = List[U8].WithCapacity(rem)
+					next.AppendSlice(rxBuf.AsSlice()[parsed.consumedBytes..rxBuf.Len()])
+					rxBuf.Clear()
+					rxBuf.AppendSlice(next.AsSlice())
+				}
+				let resp = engine.HandleRequest(parsed.request)
+				let keepAlive = parsed.request.keepAlive && handled + 1 < MAX_KEEPALIVE_REQUESTS
+				txBuf.Clear()
+				SerializeHttp1ResponseInto(txBuf, resp, keepAlive, parsed.request.method == "HEAD")
+				if !WriteAllTcp(var stream, txBuf.AsSlice()) {
+					return
+				}
+				handled += 1
+				if !keepAlive {
+					return
+				}
+			}
+			.None => {
+				match stream.Read(rxBuf, 16384) {
+					.Ok(n) => {
+						if n == 0 {
+							return
+						}
+					}
+					.Err(_) => return
+				}
+			}
+		}
+	}
+}

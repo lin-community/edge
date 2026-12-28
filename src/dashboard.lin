@@ -1,0 +1,224 @@
+//! Ops dashboard (`/_edge/dashboard`, rendered with `loom-ui` Lin Cyan dual theme and
+//! zero-trust SSR escaping) and Prometheus metrics registry (`/metrics`).
+
+import loom_ui
+import prometheus
+
+/// Prometheus telemetry handles owned by `EdgeEngine`.
+pub struct EdgeMetrics {
+	pub registry: prometheus.Registry
+	pub requestsTotal: prometheus.Counter
+	pub cacheHitsTotal: prometheus.Counter
+	pub cacheMissesTotal: prometheus.Counter
+	pub blockedTotal: prometheus.Counter
+	pub fnCallsTotal: prometheus.Counter
+	pub activeCertEpoch: prometheus.Gauge
+}
+
+def EdgeMetrics {
+	pub fun New() -> EdgeMetrics ! EdgeError {
+		let reg = match prometheus.Registry.WithNamespace("lin_edge") {
+			.Ok(r) => r
+			.Err(e) => return .Err(EdgeError.New(.ConfigError, e.ToString()))
+		}
+		let reqs = match reg.Counter("http_requests_total", "Total HTTP requests processed by lin-edge.") {
+			.Ok(c) => c
+			.Err(e) => return .Err(EdgeError.New(.ConfigError, e.ToString()))
+		}
+		let hits = match reg.Counter("cdn_cache_hits_total", "Total L1/L2 CDN cache hits.") {
+			.Ok(c) => c
+			.Err(e) => return .Err(EdgeError.New(.ConfigError, e.ToString()))
+		}
+		let misses = match reg.Counter("cdn_cache_misses_total", "Total CDN cache misses.") {
+			.Ok(c) => c
+			.Err(e) => return .Err(EdgeError.New(.ConfigError, e.ToString()))
+		}
+		let blocked = match reg.Counter("security_blocked_total", "Total requests blocked by anti-smuggling/traversal/SSRF/rate-limit.") {
+			.Ok(c) => c
+			.Err(e) => return .Err(EdgeError.New(.ConfigError, e.ToString()))
+		}
+		let fns = match reg.Counter("fn_invocations_total", "Total lin-fn serverless invocations.") {
+			.Ok(c) => c
+			.Err(e) => return .Err(EdgeError.New(.ConfigError, e.ToString()))
+		}
+		let certEpoch = match reg.Gauge("tls_cert_epoch", "Current atomic TLS/TLCP certificate reload epoch.") {
+			.Ok(g) => g
+			.Err(e) => return .Err(EdgeError.New(.ConfigError, e.ToString()))
+		}
+		.Ok(EdgeMetrics{
+			registry: reg
+			requestsTotal: reqs
+			cacheHitsTotal: hits
+			cacheMissesTotal: misses
+			blockedTotal: blocked
+			fnCallsTotal: fns
+			activeCertEpoch: certEpoch
+		})
+	}
+
+	/// Renders Prometheus text exposition format for `/metrics`.
+	pub fun RenderText(self) -> String {
+		self.registry.Render()
+	}
+}
+
+/// Renders the `/_edge/dashboard` HTML document using `loom_ui` (`AppShell`, `MetricCard`,
+/// `DataTable`, Lin Cyan light/dark dual theme tokens, and zero-trust HTML escaping).
+pub fun RenderEdgeDashboardHtml(
+	theme: loom_ui.ThemeMode,
+	configEpoch: I64,
+	certEpoch: I64,
+	cacheStats: CacheStats,
+	upstreams: List[UpstreamNodeStats],
+	fnStats: List[FnStats],
+) -> String {
+	let cards: List[loom_ui.VNode] = [
+		loom_ui.MetricCard(loom_ui.MetricCardProps{
+			label: "CDN Cache Hits (L1+L2)"
+			value: (cacheStats.l1Hits + cacheStats.l2Hits).ToString()
+			unit: "reqs"
+			delta: "L2 corrupt=" + cacheStats.l2CorruptDetected.ToString()
+			trend: .Up
+			statusLabel: "ACTIVE"
+			statusTone: .Success
+		}),
+		loom_ui.MetricCard(loom_ui.MetricCardProps{
+			label: "Cache Memory"
+			value: (cacheStats.currentBytes / 1024).ToString()
+			unit: "KiB"
+			delta: cacheStats.entryCount.ToString() + " objects"
+			trend: .Flat
+			statusLabel: "BOUNDED"
+			statusTone: .Info
+		}),
+		loom_ui.MetricCard(loom_ui.MetricCardProps{
+			label: "Config / Cert Epoch"
+			value: configEpoch.ToString() + " / " + certEpoch.ToString()
+			unit: "ver"
+			delta: "Zero-Downtime Hot Swap"
+			trend: .Up
+			statusLabel: "TLS1.3+TLCP"
+			statusTone: .Info
+		}),
+		loom_ui.MetricCard(loom_ui.MetricCardProps{
+			label: "Edge Functions"
+			value: fnStats.Len().ToString()
+			unit: "fns"
+			delta: "lin-fn Serverless"
+			trend: .Flat
+			statusLabel: "SANDBOXED"
+			statusTone: .Success
+		}),
+	]
+
+	let upRows: List[loom_ui.TableRow] = []
+	var i: I64 = 0
+	for i < upstreams.Len() {
+		let u = upstreams[i]
+		upRows.Push(loom_ui.TableRow{
+			id: u.pool + "-" + i.ToString()
+			cells: [
+				u.pool, u.addr, u.weight.ToString(), u.activeConns.ToString(), u.breakerState,
+				u.totalReqs.ToString(), u.totalErrors.ToString(),
+			]
+		})
+		i += 1
+	}
+
+	let upTable = loom_ui.DataTable(loom_ui.DataTableProps{
+		id: "lin-edge-upstreams"
+		caption: "Upstream Pools & Circuit Breakers"
+		columns: [
+			loom_ui.TableColumn{
+				key: "pool"
+				label: "Pool"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "addr"
+				label: "Address"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "weight"
+				label: "Weight"
+				align: .Right
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "conns"
+				label: "Active"
+				align: .Right
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "breaker"
+				label: "Breaker"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "reqs"
+				label: "Requests"
+				align: .Right
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "errs"
+				label: "Errors"
+				align: .Right
+				sortable: false
+			},
+		]
+		rows: upRows
+		sortCol: -1
+		sortDir: .None
+		page: 1
+		pageSize: 50
+		emptyText: "No upstream pools configured."
+	})
+
+	let content = loom_ui.Div("lui-stack", [loom_ui.Div("lui-grid", cards), upTable])
+
+	let shellHtml = loom_ui.RenderAppShell(loom_ui.AppShellProps{
+		appName: "lin-edge"
+		theme: theme
+		userRoles: ["admin"]
+		navItems: [
+			loom_ui.NavItem{
+				id: "dash"
+				label: "Overview"
+				href: "/_edge/dashboard"
+				badge: "LIVE"
+				requiredRole: ""
+				active: true
+			},
+			loom_ui.NavItem{
+				id: "metrics"
+				label: "Metrics"
+				href: "/metrics"
+				badge: "PROM"
+				requiredRole: ""
+				active: false
+			},
+		]
+		breadcrumbs: [
+			loom_ui.BreadcrumbItem{ label: "lin-edge"; href: "/_edge/dashboard" },
+			loom_ui.BreadcrumbItem{ label: "Control Plane"; href: "/_edge/dashboard" },
+		]
+		headerActionsHtml: loom_ui.Span("lui-badge", "Pure-Lin S-Tier")
+		content: content
+		sidebarFooter: loom_ui.Span("lui-muted", "lin-edge 0.1.0")
+	})
+
+	let sb = StringBuilder.WithCapacity(shellHtml.Len() + 4096)
+	sb.Append(#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>lin-edge Dashboard</title><style>"#)
+	sb.Append(loom_ui.GenerateDualThemeCss())
+	sb.Append(loom_ui.GenerateBaseStylesCss())
+	sb.Append("</style></head><body>")
+	sb.Append(shellHtml)
+	sb.Append("</body></html>")
+	sb.Build()
+}

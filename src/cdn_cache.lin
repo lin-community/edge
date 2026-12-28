@@ -1,0 +1,509 @@
+//! 2-tier CDN cache (L1 bounded-byte memory LRU + L2 `storage-kit` CRC32C-verified page store)
+//! with `ETag`/`304`, `Range` (`206`/`416`), `Vary`, `Cache-Control`, and concurrent `SingleflightGroup`.
+
+import std.strings
+import std.time
+import storage_kit
+
+const L2_PAGE_SIZE: I64 = 4096
+const L2_MAX_PAYLOAD_PER_PAGE: I64 = 4088 // [len:4][crc32c:4][payload<=4088]
+
+/// Single cached HTTP representation stored in L1 and backed by CRC32C-checked L2 pages.
+pub struct CachedEntry {
+	pub status: I64
+	pub contentType: String
+	pub etag: String
+	pub body: List[U8]
+	pub expiresAtMs: I64
+	pub lastAccessTick: I64
+	pub l2PageId: I64
+	pub l2Crc32c: U32
+}
+
+/// Runtime cache metrics snapshot.
+pub struct CacheStats {
+	pub l1Hits: I64
+	pub l2Hits: I64
+	pub l2CorruptDetected: I64
+	pub misses: I64
+	pub evictions: I64
+	pub currentBytes: I64
+	pub entryCount: I64
+}
+
+/// Computes a deterministic weak ETag `"W/\"<crc32c_hex>-<len>\""` using `storage_kit.Crc32c`.
+pub fun ComputeWeakEtag(body: Slice[U8]) -> String {
+	let crc = storage_kit.Crc32c(body)
+	let hexChars = "0123456789abcdef"
+	let sb = StringBuilder.WithCapacity(24)
+	sb.Append("W/\"")
+	var shift: I64 = 28
+	for shift >= 0 {
+		let nib = ((crc >> (shift as U32)) & 0x0Fu32) as I64
+		sb.AppendByte(hexChars.ByteAt(nib))
+		shift -= 4
+	}
+	sb.AppendByte(b'-')
+	sb.Append(body.Len().ToString())
+	sb.AppendByte(b'"')
+	sb.Build()
+}
+
+/// Parses `Cache-Control` header for cacheability (`no-store`/`private` -> bypass, `max-age=N`).
+/// Returns `(-1)` when cache must be bypassed, or TTL seconds (`>= 0`).
+pub fun ParseCacheControlTtl(headerVal: String, defaultTtlSec: I64) -> I64 {
+	if headerVal.Len() == 0 {
+		return defaultTtlSec
+	}
+	let lower = headerVal.ToAsciiLower()
+	if lower.Contains("no-store") || lower.Contains("private") {
+		return -1
+	}
+	let parts = lower.Split(",")
+	var i: I64 = 0
+	for i < parts.Len() {
+		let p = parts[i].Trim()
+		if p.StartsWith("max-age=") {
+			let numStr = p.Slice(8, p.Len()).Trim()
+			if let .Some(sec) = ParseStrictDecimalI64(numStr) {
+				return sec
+			}
+		}
+		i += 1
+	}
+	defaultTtlSec
+}
+
+/// Parses a single HTTP `Range: bytes=start-end` header against `totalLen`.
+/// Returns `.Ok(.Some((start, endInclusive)))`, `.Ok(.None)` if no Range header, or `.Err` for 416.
+pub fun ParseByteRange(rangeHeader: String, totalLen: I64) -> ?struct(I64, I64) ! EdgeError {
+	let h = rangeHeader.Trim().ToAsciiLower()
+	if h.Len() == 0 {
+		return .Ok(.None)
+	}
+	if !h.StartsWith("bytes=") || h.Contains(",") {
+		return .Err(EdgeError.New(.BadRequest, "unsupported Range header"))
+	}
+	if totalLen <= 0 {
+		return .Err(EdgeError.New(.BadRequest, "range not satisfiable on empty body"))
+	}
+	let spec = h.Slice(6, h.Len()).Trim()
+	let dash = match spec.IndexOf("-") {
+		.Some(idx) => idx
+		.None => return .Err(EdgeError.New(.BadRequest, "malformed Range header"))
+	}
+	let left = spec.Slice(0, dash).Trim()
+	let right = spec.Slice(dash + 1, spec.Len()).Trim()
+	if left.Len() == 0 {
+		// Suffix range `bytes=-N`
+		let suf = match ParseStrictDecimalI64(right) {
+			.Some(v) => if v > 0 {
+				v
+			} else {
+				return .Err(EdgeError.New(.BadRequest, "empty suffix range"))
+			}
+			.None => return .Err(EdgeError.New(.BadRequest, "invalid suffix range"))
+		}
+		let start = if suf >= totalLen { 0 } else { totalLen - suf }
+		return .Ok(.Some(.(start, totalLen - 1)))
+	}
+	let start = match ParseStrictDecimalI64(left) {
+		.Some(v) => v
+		.None => return .Err(EdgeError.New(.BadRequest, "invalid range start"))
+	}
+	if start >= totalLen {
+		return .Err(EdgeError.New(.BadRequest, "range start beyond body length"))
+	}
+	let endInc = if right.Len() == 0 {
+		totalLen - 1
+	} else {
+		match ParseStrictDecimalI64(right) {
+			.Some(v) => if v >= totalLen { totalLen - 1 } else { v }
+			.None => return .Err(EdgeError.New(.BadRequest, "invalid range end"))
+		}
+	}
+	if endInc < start {
+		return .Err(EdgeError.New(.BadRequest, "range end < start"))
+	}
+	.Ok(.Some(.(start, endInc)))
+}
+
+struct L2Meta {
+	status: I64
+	contentType: String
+	etag: String
+	expiresAtMs: I64
+	pageId: I64
+	crc32c: U32
+	payloadLen: I64
+}
+
+struct CdnCacheState {
+	maxBytes: I64
+	currentBytes: I64
+	tick: I64
+	entries: Map[String, CachedEntry]
+	l2Index: Map[String, L2Meta]
+	l2Io: storage_kit.MemPageIo
+	l2Pool: storage_kit.PageCache[storage_kit.MemPageIo]
+	l2Scratch: List[U8]
+	l1Hits: I64
+	l2Hits: I64
+	l2CorruptDetected: I64
+	misses: I64
+	evictions: I64
+}
+
+/// Thread-safe 2-tier CDN cache backed by L1 LRU memory and L2 `storage_kit` CRC32C pages.
+pub struct CdnCache {
+	state: ^CdnCacheState
+	lock: EdgeLock
+}
+
+def CdnCache {
+	pub fun New(maxBytes: I64) -> CdnCache ! EdgeError {
+		let cap = if maxBytes < 4096 { 4096 } else { maxBytes }
+		let memIo = match storage_kit.MemPageIo.New(L2_PAGE_SIZE) {
+			.Ok(m) => m
+			.Err(e) => return .Err(EdgeError.New(.CacheError, e.ToString()))
+		}
+		let pool = match storage_kit.PageCache.New(memIo, 64) {
+			.Ok(p) => p
+			.Err(e) => return .Err(EdgeError.New(.CacheError, e.ToString()))
+		}
+		let scratch = List[U8].WithCapacity(L2_PAGE_SIZE)
+		storage_kit.EnsureListLen(scratch, L2_PAGE_SIZE)
+		.Ok(CdnCache{
+			state: box CdnCacheState{
+				maxBytes: cap
+				currentBytes: 0
+				tick: 0
+				entries: [:]
+				l2Index: [:]
+				l2Io: memIo
+				l2Pool: pool
+				l2Scratch: scratch
+				l1Hits: 0
+				l2Hits: 0
+				l2CorruptDetected: 0
+				misses: 0
+				evictions: 0
+			}
+			lock: EdgeLock.New()
+		})
+	}
+
+	fun EvictLruOneLocked(st: ^CdnCacheState) -> Bool {
+		var victimKey = ""
+		var minTick: I64 = 0x7FFFFFFFFFFFFFFF
+		for k in (*st).entries.Keys() {
+			if let .Some(e) = (*st).entries.Get(k) {
+				if e.lastAccessTick < minTick {
+					minTick = e.lastAccessTick
+					victimKey = k
+				}
+			}
+		}
+		if victimKey.Len() == 0 {
+			return false
+		}
+		if let .Some(e) = (*st).entries.Get(victimKey) {
+			(*st).currentBytes -= e.body.Len()
+			_ = (*st).entries.Delete(victimKey)
+			(*st).evictions += 1
+			return true
+		}
+		false
+	}
+
+	/// Stores a cacheable entry into L1 LRU and (when payload <= 4088B) persists a CRC32C-verified
+	/// copy into L2 `storage_kit.PageCache`.
+	pub fun Put(self, key: String, status: I64, contentType: String, body: List[U8], ttlSec: I64, nowMs: I64) {
+		if ttlSec <= 0 {
+			return
+		}
+		let n = body.Len()
+		let etag = ComputeWeakEtag(body.AsSlice())
+		let crc = storage_kit.Crc32c(body.AsSlice())
+
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		if n > (*st).maxBytes {
+			return
+		}
+		if let .Some(old) = (*st).entries.Get(key) {
+			(*st).currentBytes -= old.body.Len()
+			_ = (*st).entries.Delete(key)
+		}
+		for (*st).maxBytes - (*st).currentBytes < n {
+			if !CdnCache.EvictLruOneLocked(st) {
+				break
+			}
+		}
+		// Persist small/medium objects to L2 `storage-kit` 4KB page cache with CRC32C header.
+		var pageId: I64 = -1
+		if n <= L2_MAX_PAYLOAD_PER_PAGE {
+			match (*st).l2Pool.NewPage() {
+				.Ok(h) => {
+					let frameBuf = List[U8].WithCapacity(8 + n)
+					storage_kit.AppendU32LE(frameBuf, n as U32)
+					storage_kit.AppendU32LE(frameBuf, crc)
+					frameBuf.AppendSlice(body.AsSlice())
+					match (*st).l2Pool.WriteFrameAt(h.frameId, 0, frameBuf.AsSlice()) {
+						.Ok(_) => {
+							_ = (*st).l2Pool.Unpin(h.pageId, true)
+							_ = (*st).l2Pool.FlushPage(h.pageId)
+							pageId = h.pageId
+							(*st).l2Index.Set(key, L2Meta{
+								status: status
+								contentType: contentType
+								etag: etag
+								expiresAtMs: nowMs + ttlSec * 1000
+								pageId: pageId
+								crc32c: crc
+								payloadLen: n
+							})
+						}
+						.Err(_) => {
+							_ = (*st).l2Pool.Unpin(h.pageId, false)
+						}
+					}
+				}
+				.Err(_) => {}
+			}
+		}
+
+		(*st).tick += 1
+		let bodyCopy = List[U8].WithCapacity(n)
+		bodyCopy.AppendSlice(body.AsSlice())
+		(*st).entries.Set(key, CachedEntry{
+			status: status
+			contentType: contentType
+			etag: etag
+			body: bodyCopy
+			expiresAtMs: nowMs + ttlSec * 1000
+			lastAccessTick: (*st).tick
+			l2PageId: pageId
+			l2Crc32c: crc
+		})
+		(*st).currentBytes += n
+	}
+
+	/// Looks up `key` in L1, falling back to L2 `storage_kit` page store with mandatory CRC32C
+	/// verification (any 1-byte L2 tamper is detected, counted, evicted, and returned as miss).
+	pub fun Get(self, key: String, nowMs: I64) -> ?CachedEntry {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		if let .Some(e) = (*st).entries.Get(key) {
+			if nowMs <= e.expiresAtMs {
+				(*st).tick += 1
+				var updated = e
+				updated.lastAccessTick = (*st).tick
+				(*st).entries.Set(key, updated)
+				(*st).l1Hits += 1
+				return .Some(updated)
+			}
+			// Expired in L1.
+			(*st).currentBytes -= e.body.Len()
+			_ = (*st).entries.Delete(key)
+		}
+
+		// L2 fallback: read directly from `l2Io` / `l2Pool` and verify stored CRC32C!
+		if let .Some(meta) = (*st).l2Index.Get(key) {
+			if nowMs > meta.expiresAtMs {
+				_ = (*st).l2Index.Delete(key)
+				(*st).misses += 1
+				return .None
+			}
+			match (*st).l2Io.ReadPageInto(meta.pageId, (*st).l2Scratch) {
+				.Ok(_) => {
+					let raw = (*st).l2Scratch.AsSlice()
+					let storedLen = storage_kit.ReadU32LE(raw, 0) as I64
+					let storedCrc = storage_kit.ReadU32LE(raw, 4)
+					if storedLen != meta.payloadLen || storedLen < 0 ||
+							storedLen > L2_MAX_PAYLOAD_PER_PAGE || storedCrc != meta.crc32c {
+						(*st).l2CorruptDetected += 1
+						_ = (*st).l2Index.Delete(key)
+						(*st).misses += 1
+						return .None
+					}
+					let payloadSlice = raw[8..8 + storedLen]
+					let actualCrc = storage_kit.Crc32c(payloadSlice)
+					if actualCrc != meta.crc32c {
+						(*st).l2CorruptDetected += 1
+						_ = (*st).l2Index.Delete(key)
+						(*st).misses += 1
+						return .None
+					}
+					let restored = List[U8].WithCapacity(storedLen)
+					restored.AppendSlice(payloadSlice)
+					(*st).l2Hits += 1
+					return .Some(CachedEntry{
+						status: meta.status
+						contentType: meta.contentType
+						etag: meta.etag
+						body: restored
+						expiresAtMs: meta.expiresAtMs
+						lastAccessTick: (*st).tick
+						l2PageId: meta.pageId
+						l2Crc32c: meta.crc32c
+					})
+				}
+				.Err(_) => {
+					(*st).l2CorruptDetected += 1
+					_ = (*st).l2Index.Delete(key)
+				}
+			}
+		}
+
+		(*st).misses += 1
+		.None
+	}
+
+	/// Evicts an entry from L1 only (leaving L2 intact) — used by tests to verify L2 fallback & tamper detection.
+	pub fun EvictL1OnlyForTest(self, key: String) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		if let .Some(e) = (*st).entries.Get(key) {
+			(*st).currentBytes -= e.body.Len()
+			_ = (*st).entries.Delete(key)
+		}
+	}
+
+	/// Corrupts 1 byte directly in L2 backing `MemPageIo` for negative bit-rot detection tests.
+	pub fun CorruptL2ByteForTest(self, key: String, byteOffset: I64) -> Bool {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		match (*self.state).l2Index.Get(key) {
+			.Some(meta) => {
+				match (*self.state).l2Io.CorruptByte(meta.pageId, 8 + byteOffset, 0x01u8) {
+					.Ok(_) => true
+					.Err(_) => false
+				}
+			}
+			.None => false
+		}
+	}
+
+	pub fun Stats(self) -> CacheStats {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		CacheStats{
+			l1Hits: (*st).l1Hits
+			l2Hits: (*st).l2Hits
+			l2CorruptDetected: (*st).l2CorruptDetected
+			misses: (*st).misses
+			evictions: (*st).evictions
+			currentBytes: (*st).currentBytes
+			entryCount: (*st).entries.Len()
+		}
+	}
+}
+
+/// Builds an HTTP response from a cached entry, honoring `If-None-Match` (`304`) and `Range` (`206`/`416`).
+pub fun BuildCachedHttpResponse(entry: CachedEntry, req: EdgeRequest, cacheLabel: String) -> EdgeResponse {
+	let inm = req.Header("if-none-match").Trim()
+	if inm.Len() > 0 && (inm == entry.etag || inm == "*") {
+		let r304 = EdgeResponse.Empty(304)
+		r304.headers.Set("ETag", entry.etag)
+		r304.headers.Set("X-Cache", cacheLabel)
+		return r304
+	}
+	let rangeHdr = req.Header("range")
+	if rangeHdr.Len() > 0 {
+		match ParseByteRange(rangeHdr, entry.body.Len()) {
+			.Ok(.Some(bounds)) => {
+				let start = bounds.0
+				let endInc = bounds.1
+				let sliceLen = endInc - start + 1
+				let part = List[U8].WithCapacity(sliceLen)
+				part.AppendSlice(entry.body.AsSlice()[start..endInc + 1])
+				let r206 = EdgeResponse.New(206, entry.contentType, part)
+				r206.headers.Set("ETag", entry.etag)
+				r206.headers.Set("Accept-Ranges", "bytes")
+				r206.headers.Set(
+					"Content-Range",
+					"bytes " + start.ToString() + "-" + endInc.ToString() + "/" + entry.body.Len().ToString(),
+				)
+				r206.headers.Set("X-Cache", cacheLabel)
+				return r206
+			}
+			.Ok(.None) => {}
+			.Err(_) => {
+				let r416 = EdgeResponse.Empty(416)
+				r416.headers.Set("Content-Range", "bytes */" + entry.body.Len().ToString())
+				r416.headers.Set("X-Cache", cacheLabel)
+				return r416
+			}
+		}
+	}
+	let resp = EdgeResponse.New(entry.status, entry.contentType, entry.body)
+	resp.headers.Set("ETag", entry.etag)
+	resp.headers.Set("Accept-Ranges", "bytes")
+	resp.headers.Set("X-Cache", cacheLabel)
+	resp
+}
+
+struct InflightCall {
+	waiters: List[Channel[EdgeResponse]]
+}
+
+struct SingleflightState {
+	inflight: Map[String, ^InflightCall]
+}
+
+/// True concurrent Singleflight group coalescing N simultaneous misses for the same key into
+/// exactly 1 upstream/origin execution (`--race` safe).
+pub struct SingleflightGroup {
+	state: ^SingleflightState
+	lock: EdgeLock
+}
+
+def SingleflightGroup {
+	pub fun New() -> SingleflightGroup {
+		SingleflightGroup{ state: box SingleflightState{ inflight: [:] }; lock: EdgeLock.New() }
+	}
+
+	/// Executes `loader()` at most once for all concurrent callers sharing `key`, broadcasting
+	/// the resulting `EdgeResponse` to every coalesced waiter.
+	pub fun Do(self, key: String, loader: () -> EdgeResponse) -> EdgeResponse {
+		self.lock.Lock()
+		if let .Some(call) = (*self.state).inflight.Get(key) {
+			let ch: Channel[EdgeResponse] = Channel[EdgeResponse].New(1)
+			(*call).waiters.Push(ch)
+			self.lock.Unlock()
+			return match <-ch {
+				.Some(resp) => resp
+				.None => EdgeResponse.Text(502, "singleflight channel closed")
+			}
+		}
+		let call = box InflightCall{ waiters: [] }
+		(*self.state).inflight.Set(key, call)
+		self.lock.Unlock()
+
+		let result = loader()
+
+		self.lock.Lock()
+		_ = (*self.state).inflight.Delete(key)
+		let waiters = (*call).waiters
+		self.lock.Unlock()
+
+		var i: I64 = 0
+		for i < waiters.Len() {
+			let wch = waiters[i]
+			_ = wch.TrySend(result)
+			i += 1
+		}
+		result
+	}
+}
+
+/// Monotonic wall-clock helper in milliseconds.
+@NoGC
+pub fun NowMillis() -> I64 {
+	time.NowNanos() / 1_000_000
+}

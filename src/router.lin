@@ -1,0 +1,80 @@
+//! Fast zero-allocation HTTP route table supporting exact, longest-prefix, and wildcard matching.
+
+import std.strings
+
+/// Compiled route table for fast O(1) exact and longest-prefix matching.
+pub struct RouteTable {
+	exact: Map[String, RouteRule]
+	prefixes: List[RouteRule]
+	wildcards: List[RouteRule]
+}
+
+def RouteTable {
+	pub fun Build(rules: List[RouteRule]) -> RouteTable {
+		let exact: Map[String, RouteRule] = [:]
+		let prefixes: List[RouteRule] = []
+		let wildcards: List[RouteRule] = []
+		var i: I64 = 0
+		for i < rules.Len() {
+			let r = rules[i]
+			match r.matchKind {
+				.Exact => exact.Set(r.pattern, r)
+				.Prefix => prefixes.Push(r)
+				.Wildcard => wildcards.Push(r)
+			}
+			i += 1
+		}
+		// Sort prefix rules descending by pattern length so first match is always longest-prefix.
+		var a: I64 = 1
+		for a < prefixes.Len() {
+			let cur = prefixes[a]
+			var b = a - 1
+			for b >= 0 && prefixes[b].pattern.Len() < cur.pattern.Len() {
+				prefixes[b + 1] = prefixes[b]
+				b -= 1
+			}
+			prefixes[b + 1] = cur
+			a += 1
+		}
+		RouteTable{ exact: exact; prefixes: prefixes; wildcards: wildcards }
+	}
+
+	/// Matches `path` in priority order: Exact -> Longest Prefix -> Wildcard.
+	pub fun Match(self, path: String) -> ?RouteRule {
+		if let .Some(hit) = self.exact.Get(path) {
+			return .Some(hit)
+		}
+		var i: I64 = 0
+		for i < self.prefixes.Len() {
+			let r = self.prefixes[i]
+			if path.StartsWith(r.pattern) {
+				return .Some(r)
+			}
+			i += 1
+		}
+		i = 0
+		for i < self.wildcards.Len() {
+			let r = self.wildcards[i]
+			if WildcardMatch(r.pattern, path) {
+				return .Some(r)
+			}
+			i += 1
+		}
+		.None
+	}
+}
+
+/// Simple `*` wildcard matcher (supports prefix `*suffix`, `prefix*`, and `prefix*suffix`).
+pub fun WildcardMatch(pattern: String, text: String) -> Bool {
+	if pattern == "*" {
+		return true
+	}
+	match pattern.IndexOf("*") {
+		.None => pattern == text
+		.Some(star) => {
+			let pre = pattern.Slice(0, star)
+			let suf = pattern.Slice(star + 1, pattern.Len())
+			text.Len() >= pre.Len() + suf.Len() && text.StartsWith(pre) && text.EndsWith(suf)
+		}
+	}
+}

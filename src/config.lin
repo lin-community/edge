@@ -1,0 +1,274 @@
+//! Declarative `lin-edge.toml` configuration parser (powered by `lin-community/toml`)
+//! and thread-safe atomic runtime hot-reload store (`ConfigStore`).
+
+import std.strings
+import toml
+
+/// Route match mode.
+pub enum RouteMatchKind {
+	Exact
+	Prefix
+	Wildcard
+}
+
+/// Destination backend target for a matched route.
+pub enum RouteTarget {
+	Static
+	Upstream(String)
+	Function(String)
+	Redirect(I64, String)
+}
+
+/// Single HTTP routing rule.
+pub struct RouteRule {
+	pub matchKind: RouteMatchKind
+	pub pattern: String
+	pub target: RouteTarget
+	pub cacheTtlSec: I64
+}
+
+/// Single upstream origin server entry inside a named pool.
+pub struct UpstreamTarget {
+	pub host: String
+	pub port: I64
+	pub weight: I64
+}
+
+/// Load-balancing algorithm for an upstream pool.
+pub enum BalancePolicy {
+	WeightedRoundRobin
+	LeastConn
+}
+
+/// Named upstream pool definition.
+pub struct UpstreamPoolConfig {
+	pub name: String
+	pub policy: BalancePolicy
+	pub targets: List[UpstreamTarget]
+}
+
+/// Top-level `lin-edge` configuration model.
+pub struct EdgeConfig {
+	pub listenAddr: String = "127.0.0.1:8080"
+	pub staticDir: String = ""
+	pub allowLoopbackUpstreams: Bool = false
+	pub maxBodyBytes: I64 = DEFAULT_MAX_BODY_BYTES
+	pub compressMinBytes: I64 = 256
+	pub cacheMaxBytes: I64 = 16_777_216
+	pub cacheDefaultTtlSec: I64 = 60
+	pub rateLimitPerSec: I64 = 1000
+	pub rateLimitMaxKeys: I64 = 4096
+	pub breakerFailureThreshold: I64 = 5
+	pub breakerOpenDurationMs: I64 = 15000
+	pub upstreams: List[UpstreamPoolConfig] = []
+	pub routes: List[RouteRule] = []
+}
+
+def EdgeConfig {
+	pub fun Default() -> EdgeConfig {
+		EdgeConfig{}
+	}
+
+	/// Validates bounds and SSRF policy across every configured upstream target.
+	pub fun Validate(self) -> Unit ! EdgeError {
+		if self.maxBodyBytes <= 0 || self.maxBodyBytes > 67_108_864 {
+			return .Err(EdgeError.New(.ConfigError, "maxBodyBytes out of range"))
+		}
+		if self.compressMinBytes < 0 {
+			return .Err(EdgeError.New(.ConfigError, "compressMinBytes must be >= 0"))
+		}
+		if self.cacheMaxBytes < 4096 {
+			return .Err(EdgeError.New(.ConfigError, "cacheMaxBytes must be >= 4096"))
+		}
+		if self.rateLimitPerSec < 1 || self.rateLimitMaxKeys < 1 {
+			return .Err(EdgeError.New(.ConfigError, "rate limit config must be >= 1"))
+		}
+		var ui: I64 = 0
+		for ui < self.upstreams.Len() {
+			let pool = self.upstreams[ui]
+			var ti: I64 = 0
+			for ti < pool.targets.Len() {
+				let t = pool.targets[ti]
+				try ValidateUpstreamHost(t.host, self.allowLoopbackUpstreams)
+				if t.port < 1 || t.port > 65535 {
+					return .Err(EdgeError.New(.ConfigError, "upstream port out of range"))
+				}
+				if t.weight < 1 || t.weight > 1000 {
+					return .Err(EdgeError.New(.ConfigError, "upstream weight out of range"))
+				}
+				ti += 1
+			}
+			ui += 1
+		}
+		.Ok(.())
+	}
+}
+
+/// Parses declarative `lin-edge.toml` text into a validated `EdgeConfig`.
+pub fun ParseEdgeConfigToml(src: String) -> EdgeConfig ! EdgeError {
+	let doc = match toml.Parse(src) {
+		.Ok(v) => v
+		.Err(e) => return .Err(EdgeError.New(.ConfigError, "TOML parse error: " + e.ToString()))
+	}
+	var cfg = EdgeConfig.Default()
+	cfg.listenAddr = doc.GetStringOr("server.listen", cfg.listenAddr)
+	cfg.staticDir = doc.GetStringOr("server.static_dir", cfg.staticDir)
+	if let .Some(b) = doc.GetPath("security.allow_loopback_upstreams") {
+		cfg.allowLoopbackUpstreams = b.AsBoolOr(false)
+	}
+	if let .Some(v) = doc.GetPath("security.max_body_bytes") {
+		cfg.maxBodyBytes = v.AsIntOr(cfg.maxBodyBytes)
+	}
+	if let .Some(v) = doc.GetPath("compression.min_bytes") {
+		cfg.compressMinBytes = v.AsIntOr(cfg.compressMinBytes)
+	}
+	if let .Some(v) = doc.GetPath("cache.max_bytes") {
+		cfg.cacheMaxBytes = v.AsIntOr(cfg.cacheMaxBytes)
+	}
+	if let .Some(v) = doc.GetPath("cache.default_ttl_sec") {
+		cfg.cacheDefaultTtlSec = v.AsIntOr(cfg.cacheDefaultTtlSec)
+	}
+	if let .Some(v) = doc.GetPath("resilience.rate_limit_per_sec") {
+		cfg.rateLimitPerSec = v.AsIntOr(cfg.rateLimitPerSec)
+	}
+	if let .Some(v) = doc.GetPath("resilience.rate_limit_max_keys") {
+		cfg.rateLimitMaxKeys = v.AsIntOr(cfg.rateLimitMaxKeys)
+	}
+	if let .Some(v) = doc.GetPath("resilience.breaker_failure_threshold") {
+		cfg.breakerFailureThreshold = v.AsIntOr(cfg.breakerFailureThreshold)
+	}
+	if let .Some(v) = doc.GetPath("resilience.breaker_open_duration_ms") {
+		cfg.breakerOpenDurationMs = v.AsIntOr(cfg.breakerOpenDurationMs)
+	}
+
+	// Parse [[upstreams]] array of tables.
+	if let .Some(upVal) = doc.Get("upstreams") {
+		if let .Some(arr) = upVal.AsArray() {
+			var i: I64 = 0
+			for i < arr.Len() {
+				let item = arr[i]
+				let name = item.GetStringOr("name", "")
+				if name.Len() == 0 {
+					return .Err(EdgeError.New(.ConfigError, "upstream entry missing 'name'"))
+				}
+				let polStr = item.GetStringOr("policy", "wrr").ToAsciiLower()
+				let pol: BalancePolicy = if polStr == "least_conn" {
+					.LeastConn
+				} else {
+					.WeightedRoundRobin
+				}
+				let targets: List[UpstreamTarget] = []
+				if let .Some(tArrVal) = item.Get("targets") {
+					if let .Some(tArr) = tArrVal.AsArray() {
+						var ti: I64 = 0
+						for ti < tArr.Len() {
+							let tv = tArr[ti]
+							let host = tv.GetStringOr("host", "")
+							let port = match tv.Get("port") {
+								.Some(p) => p.AsIntOr(0)
+								.None => 0
+							}
+							let weight = match tv.Get("weight") {
+								.Some(w) => w.AsIntOr(1)
+								.None => 1
+							}
+							targets.Push(UpstreamTarget{ host: host; port: port; weight: weight })
+							ti += 1
+						}
+					}
+				}
+				cfg.upstreams.Push(UpstreamPoolConfig{ name: name; policy: pol; targets: targets })
+				i += 1
+			}
+		}
+	}
+
+	// Parse [[routes]] array of tables.
+	if let .Some(rtVal) = doc.Get("routes") {
+		if let .Some(arr) = rtVal.AsArray() {
+			var i: I64 = 0
+			for i < arr.Len() {
+				let item = arr[i]
+				let pat = item.GetStringOr("path", "")
+				let kindStr = item.GetStringOr("match", "prefix").ToAsciiLower()
+				let mk: RouteMatchKind = if kindStr == "exact" {
+					.Exact
+				} else if kindStr == "wildcard" {
+					.Wildcard
+				} else {
+					.Prefix
+				}
+				let targetStr = item.GetStringOr("target", "static")
+				let ttl = match item.Get("cache_ttl_sec") {
+					.Some(v) => v.AsIntOr(cfg.cacheDefaultTtlSec)
+					.None => cfg.cacheDefaultTtlSec
+				}
+				let target: RouteTarget = if targetStr == "static" {
+					.Static
+				} else if targetStr.StartsWith("upstream:") {
+					.Upstream(targetStr.Slice(9, targetStr.Len()))
+				} else if targetStr.StartsWith("fn:") {
+					.Function(targetStr.Slice(3, targetStr.Len()))
+				} else if targetStr.StartsWith("redirect:") {
+					.Redirect(302, targetStr.Slice(9, targetStr.Len()))
+				} else {
+					return .Err(EdgeError.New(.ConfigError, "unknown route target: " + targetStr))
+				}
+				cfg.routes.Push(RouteRule{
+					matchKind: mk
+					pattern: pat
+					target: target
+					cacheTtlSec: ttl
+				})
+				i += 1
+			}
+		}
+	}
+
+	try cfg.Validate()
+	.Ok(cfg)
+}
+
+struct ConfigStoreState {
+	current: EdgeConfig
+	epoch: I64
+}
+
+/// Thread-safe atomic configuration store supporting validated hot reload.
+pub struct ConfigStore {
+	state: ^ConfigStoreState
+	lock: EdgeLock
+}
+
+def ConfigStore {
+	pub fun New(initial: EdgeConfig) -> ConfigStore ! EdgeError {
+		try initial.Validate()
+		.Ok(ConfigStore{
+			state: box ConfigStoreState{ current: initial; epoch: 1 }
+			lock: EdgeLock.New()
+		})
+	}
+
+	pub fun Current(self) -> EdgeConfig {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).current
+	}
+
+	pub fun Epoch(self) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).epoch
+	}
+
+	/// Atomically parses, validates, and swaps in a new `EdgeConfig` from TOML text.
+	/// On error, the active configuration remains completely untouched.
+	pub fun ReloadToml(self, tomlSrc: String) -> I64 ! EdgeError {
+		let next = try ParseEdgeConfigToml(tomlSrc)
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).current = next
+		(*self.state).epoch += 1
+		.Ok((*self.state).epoch)
+	}
+}

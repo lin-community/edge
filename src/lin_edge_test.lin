@@ -1,0 +1,548 @@
+//! Comprehensive unit, security adversarial, concurrency (`--race`), and real TCP Keep-Alive
+//! integration tests for `lin-edge`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import std.fs
+import std.net
+import std.strings
+import std.testing
+import std.time
+
+@Test
+pub fun TestHttp1AntiSmugglingPathTraversalAndSsrf(t: ^testing.Test) {
+	// 1. Valid GET + Content-Length POST + chunked POST.
+	let okGet = "GET /static/app.js?v=1 HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: zstd, br, gzip\r\n\r\n"
+	match ParseHttp1Request(okGet.Bytes(), DEFAULT_MAX_BODY_BYTES, "10.1.2.3") {
+		.Ok(.Some(p)) => {
+			t.Equal(p.request.method, "GET")
+			t.Equal(p.request.path, "/static/app.js")
+			t.Equal(p.request.query, "v=1")
+			t.Equal(p.consumedBytes, okGet.Len())
+		}
+		_ => t.Fail("valid GET failed")
+	}
+
+	let okChunk = "POST /api/data HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+	match ParseHttp1Request(okChunk.Bytes(), DEFAULT_MAX_BODY_BYTES, "10.1.2.3") {
+		.Ok(.Some(p)) => t.Equal(String.FromBytes(p.request.body.AsSlice()), "hello world")
+		_ => t.Fail("valid chunked POST failed")
+	}
+
+	// 2. Anti-smuggling: CL.CL, CL.TE, TE.CL, obfuscated TE, obs-fold, NUL injection.
+	let attacks: List[String] = [
+		"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length: 8\r\n\r\nabcd",
+		"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+		"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n",
+		"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+		"GET / HTTP/1.1\r\nHost: a\r\n X-Obs-Fold: bad\r\n\r\n",
+		"GET / HTTP/1.1\r\nHost: a\r\nX-Evil: foo\0bar\r\n\r\n",
+	]
+	var i: I64 = 0
+	for i < attacks.Len() {
+		match ParseHttp1Request(attacks[i].Bytes(), DEFAULT_MAX_BODY_BYTES, "1.2.3.4") {
+			.Ok(_) => t.Fail("smuggling attack #" + i.ToString() + " was NOT blocked!")
+			.Err(e) => t.Assert(e.kind == .SmugglingBlocked || e.kind == .BadRequest, "expected SmugglingBlocked")
+		}
+		i += 1
+	}
+
+	// 3. Static path traversal sanitization.
+	t.Equal(
+		match SanitizeStaticPath("/static/a/b.txt") {
+			.Ok(s) => s
+			.Err(_) => ""
+		},
+		"static/a/b.txt",
+	)
+	let badPaths: List[String] = [
+		"/../etc/passwd", "/static/../../etc/shadow", "/%2e%2e/secret", "/%2E%2e/secret",
+		"/%252e%252e/double-encoded", #"/a\..\b"#, "/file%00.png",
+	]
+	i = 0
+	for i < badPaths.Len() {
+		match SanitizeStaticPath(badPaths[i]) {
+			.Ok(s) => t.Fail("traversal path allowed: " + badPaths[i] + " -> " + s)
+			.Err(e) => t.Assert(e.kind == .PathTraversalBlocked, "expected PathTraversalBlocked")
+		}
+		i += 1
+	}
+
+	// 4. SSRF guard across IPv4, decimal/octal/hex obfuscation, cloud metadata, IPv6, and ::ffff: mapped.
+	let ssrfHosts: List[String] = [
+		"127.0.0.1", "127.255.0.1", "localhost", "sub.localhost", "10.0.0.1", "172.16.5.4",
+		"192.168.1.10", "169.254.169.254", "2130706433", "0x7f000001", "0177.0.0.1", "::1", "[::1]",
+		"::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:7f00:1", "fc00::1", "fd12::1",
+		"fe80::1",
+	]
+	i = 0
+	for i < ssrfHosts.Len() {
+		match ValidateUpstreamHost(ssrfHosts[i], false) {
+			.Ok(_) => t.Fail("SSRF host allowed: " + ssrfHosts[i])
+			.Err(e) => t.Assert(e.kind == .SsrfBlocked, "expected SsrfBlocked for " + ssrfHosts[i])
+		}
+		i += 1
+	}
+	// Public host allowed; loopback allowed only when allowLoopback=true.
+	match ValidateUpstreamHost("93.184.216.34", false) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match ValidateUpstreamHost("127.0.0.1", true) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	// Cloud metadata STILL blocked even when allowLoopback=true!
+	match ValidateUpstreamHost("169.254.169.254", true) {
+		.Ok(_) => t.Fail("metadata IP must remain blocked even with allowLoopback=true")
+		.Err(e) => t.Assert(e.kind == .SsrfBlocked, "expected SsrfBlocked")
+	}
+}
+
+@Test
+pub fun TestTomlConfigParseAndAtomicHotReload(t: ^testing.Test) {
+	let toml1 = """
+		[server]
+		listen = "127.0.0.1:8080"
+		static_dir = "/tmp/web"
+
+		[security]
+		allow_loopback_upstreams = true
+		max_body_bytes = 2097152
+
+		[compression]
+		min_bytes = 256
+
+		[cache]
+		max_bytes = 1048576
+		default_ttl_sec = 30
+
+		[[upstreams]]
+		name = "api"
+		policy = "wrr"
+		targets = [
+		  { host = "127.0.0.1", port = 9001, weight = 3 },
+		  { host = "127.0.0.1", port = 9002, weight = 1 },
+		]
+
+		[[routes]]
+		path = "/api/"
+		match = "prefix"
+		target = "upstream:api"
+		cache_ttl_sec = 15
+		"""
+	let cfg1 = match ParseEdgeConfigToml(toml1) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(cfg1.upstreams.Len(), 1)
+	t.Equal(cfg1.upstreams[0].targets.Len(), 2)
+	t.Equal(cfg1.routes.Len(), 1)
+
+	let store = match ConfigStore.New(cfg1) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(store.Epoch(), 1)
+
+	// SSRF-violating reload (169.254.169.254) must fail and preserve epoch 1!
+	let badReload = """
+		[[upstreams]]
+		name = "evil"
+		targets = [{ host = "169.254.169.254", port = 80, weight = 1 }]
+		"""
+	match store.ReloadToml(badReload) {
+		.Ok(_) => t.Fail("expected SSRF config reload rejection")
+		.Err(e) => t.Assert(e.kind == .SsrfBlocked, "expected SsrfBlocked")
+	}
+	t.Equal(store.Epoch(), 1)
+
+	// Valid reload advances epoch atomically to 2.
+	let okReload = """
+		[server]
+		listen = "127.0.0.1:9090"
+		"""
+	match store.ReloadToml(okReload) {
+		.Ok(ep) => t.Equal(ep, 2)
+		.Err(e) => t.Fail(e.ToString())
+	}
+	t.Equal(store.Current().listenAddr, "127.0.0.1:9090")
+}
+
+@Test
+pub fun TestCdnCacheL1L2TamperDetectionRangeEtagAndSingleflight50(t: ^testing.Test) {
+	let cache = match CdnCache.New(65536) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let now = NowMillis()
+	let body = List[U8].WithCapacity(256)
+	var i: I64 = 0
+	for i < 256 {
+		body.Push(b'A' + (i % 26) as U8)
+		i += 1
+	}
+	cache.Put("k1", 200, "text/plain", body, 60, now)
+
+	// 1. L1 HIT + ETag 304 + Range 206 + invalid Range 416.
+	let hit1 = match cache.Get("k1", now) {
+		.Some(e) => e
+		.None => {
+			t.Fail("expected L1 hit")
+			return
+		}
+	}
+	let req304 = EdgeRequest.Simple("GET", "/k1")
+	req304.headers.Set("if-none-match", hit1.etag)
+	let r304 = BuildCachedHttpResponse(hit1, req304, "HIT")
+	t.Equal(r304.status, 304)
+
+	let req206 = EdgeRequest.Simple("GET", "/k1")
+	req206.headers.Set("range", "bytes=0-63")
+	let r206 = BuildCachedHttpResponse(hit1, req206, "HIT")
+	t.Equal(r206.status, 206)
+	t.Equal(r206.body.Len(), 64)
+	t.Equal(r206.headers.GetOr("Content-Range", ""), "bytes 0-63/256")
+
+	let req416 = EdgeRequest.Simple("GET", "/k1")
+	req416.headers.Set("range", "bytes=9999-10000")
+	t.Equal(BuildCachedHttpResponse(hit1, req416, "HIT").status, 416)
+
+	// 2. Evict L1 only -> L2 `storage_kit` CRC32C fallback succeeds!
+	cache.EvictL1OnlyForTest("k1")
+	match cache.Get("k1", now) {
+		.Some(e) => t.Equal(e.body.Len(), 256)
+		.None => t.Fail("expected L2 storage-kit hit after L1 eviction")
+	}
+	t.Equal(cache.Stats().l2Hits, 1)
+
+	// 3. Corrupt 1 byte in L2 backing page -> CRC32C detects tamper and returns miss!
+	t.Assert(cache.CorruptL2ByteForTest("k1", 10), "corrupt L2 byte")
+	match cache.Get("k1", now) {
+		.Some(_) => t.Fail("corrupted L2 entry MUST NOT be served!")
+		.None => {}
+	}
+	t.Equal(cache.Stats().l2CorruptDetected, 1)
+
+	// 4. 50 concurrent goroutines hitting SingleflightGroup on the same key -> EXACTLY 1 origin call!
+	let sf = SingleflightGroup.New()
+	let originCalls = box atomic.I64.New(0)
+	let done: Channel[I64] = Channel[I64].New(50)
+	i = 0
+	for i < 50 {
+		_ = spawn {
+			let r = sf.Do("hot-key") { =>
+				_ = (*originCalls).FetchAdd(1)
+				time.SleepMillis(20)
+				EdgeResponse.Text(200, "origin-payload")
+			}
+			_ = done <- r.status
+		}
+		i += 1
+	}
+	var ok200: I64 = 0
+	i = 0
+	for i < 50 {
+		if let .Some(st) = <-done {
+			if st == 200 {
+				ok200 += 1
+			}
+		}
+		i += 1
+	}
+	t.Equal(ok200, 50)
+	t.Equal((*originCalls).Load(), 1, "50 concurrent singleflight misses must coalesce into 1 origin fetch")
+}
+
+@Test
+pub fun TestCompressionGzipBrotliZstdRoundTrip(t: ^testing.Test) {
+	t.Assert(NegotiateEncoding("gzip, deflate, br, zstd") == .Zstd, "prefer zstd")
+	t.Assert(NegotiateEncoding("gzip;q=1.0, br;q=0.5, zstd;q=0") == .Gzip, "respect q-weights & q=0")
+	t.Assert(NegotiateEncoding("br, gzip") == .Brotli, "prefer br over gzip")
+
+	let sb = StringBuilder.WithCapacity(2048)
+	var i: I64 = 0
+	for i < 40 {
+		sb.Append("lin-edge pure-Lin CDN compression verification payload with repeatable text 0123456789. ")
+		i += 1
+	}
+	let rawStr = sb.Build()
+	let raw = List[U8].WithCapacity(rawStr.Len())
+	raw.AppendSlice(rawStr.Bytes())
+
+	let algos: List[ContentEncoding] = [.Gzip, .Brotli, .Zstd]
+	i = 0
+	for i < algos.Len() {
+		let enc = algos[i]
+		let comp = match CompressBytes(enc, raw) {
+			.Ok(b) => b
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Assert(comp.Len() < raw.Len(), enc.ToString() + " must shrink compressible payload")
+		let dec = match DecompressBytesChecked(enc, comp, 65536) {
+			.Ok(b) => b
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(String.FromBytes(dec.AsSlice()), rawStr, enc.ToString() + " round-trip mismatch")
+		i += 1
+	}
+}
+
+@Test
+pub fun TestAcmeTlsTlcpHotSwapLinFnAndDashboard(t: ^testing.Test) {
+	let cfg = EdgeConfig.Default()
+	let eng = match EdgeEngine.New(cfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// 1. ACME HTTP-01 token validation & TTL.
+	let now = NowMillis()
+	match eng.acme.Put("valid_Token-123", "valid_Token-123.thumbprint", 60_000, now) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match eng.acme.Put("../bad", "x", 60_000, now) {
+		.Ok(_) => t.Fail("expected invalid ACME token rejection")
+		.Err(_) => {}
+	}
+	let acmeResp = eng.HandleRequest(EdgeRequest.Simple("GET", "/.well-known/acme-challenge/valid_Token-123"))
+	t.Equal(acmeResp.status, 200)
+	t.Equal(String.FromBytes(acmeResp.body.AsSlice()), "valid_Token-123.thumbprint")
+
+	// 2. TLS 1.3 + GM/T 0024 TLCP dual-cert SNI + zero-downtime hot-swap.
+	let b1 = match eng.certs.InstallOrSwap("*.edge.test", .Tls13, "fp-v1", "", 1900000000) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(b1.epoch, 1)
+	match eng.certs.ResolveSni("api.edge.test") {
+		.Some(c) => t.Equal(c.certFingerprint, "fp-v1")
+		.None => t.Fail("wildcard SNI lookup failed")
+	}
+	let b2 = match eng.certs.InstallOrSwap("*.edge.test", .TlcpDualCert, "sm3-sign-v2", "sm3-enc-v2", 2000000000) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(b2.epoch, 2)
+	match eng.certs.ResolveSni("api.edge.test") {
+		.Some(c) => {
+			t.Assert(c.profile == .TlcpDualCert, "hot-swapped to TLCP dual-cert")
+			t.Equal(c.encCertFingerprint, "sm3-enc-v2")
+		}
+		.None => t.Fail("hot-swapped SNI lookup failed")
+	}
+
+	// 3. `lin-fn` deploy v1 -> v2 -> rollback + fuel/input/output budget enforcement.
+	let tightBudget = WasmSandboxBudget{
+		maxInputBytes: 32
+		maxOutputBytes: 64
+		maxSteps: 50
+		timeoutMs: 100
+	}
+	_ = eng.fns.Deploy("greet", tightBudget, (ctx: FnContext) => {
+		try ctx.ConsumeFuel(5)
+		.Ok(EdgeResponse.Text(200, "v1-hello"))
+	})
+	let rV1 = eng.HandleRequest(EdgeRequest.Simple("GET", "/fn/greet"))
+	t.Equal(String.FromBytes(rV1.body.AsSlice()), "v1-hello")
+
+	_ = eng.fns.Deploy("greet", tightBudget, (ctx: FnContext) => {
+		try ctx.ConsumeFuel(5)
+		.Ok(EdgeResponse.Text(200, "v2-hello"))
+	})
+	let rV2 = eng.HandleRequest(EdgeRequest.Simple("GET", "/fn/greet"))
+	t.Equal(String.FromBytes(rV2.body.AsSlice()), "v2-hello")
+
+	_ = eng.fns.Rollback("greet")
+	let rRb = eng.HandleRequest(EdgeRequest.Simple("GET", "/fn/greet"))
+	t.Equal(String.FromBytes(rRb.body.AsSlice()), "v1-hello")
+
+	// Fuel exhaustion -> 504.
+	_ = eng.fns.Deploy("spin", tightBudget, (ctx: FnContext) => {
+		try ctx.ConsumeFuel(100)
+		.Ok(EdgeResponse.Text(200, "unreachable"))
+	})
+	t.Equal(eng.HandleRequest(EdgeRequest.Simple("GET", "/fn/spin")).status, 504)
+
+	// Input overflow -> 413.
+	let bigReq = EdgeRequest.Simple("POST", "/fn/greet")
+	bigReq.body.AppendSlice("0123456789012345678901234567890123456789".Bytes())
+	t.Equal(eng.HandleRequest(bigReq).status, 413)
+
+	// 4. `/_edge/dashboard` (loom-ui) & `/metrics` (prometheus).
+	let dash = eng.HandleRequest(EdgeRequest.Simple("GET", "/_edge/dashboard"))
+	t.Equal(dash.status, 200)
+	let dashHtml = String.FromBytes(dash.body.AsSlice())
+	t.Assert(dashHtml.Contains("lin-edge") && dashHtml.Contains("TLS1.3+TLCP"), "dashboard HTML missing key markers")
+	let prom = eng.HandleRequest(EdgeRequest.Simple("GET", "/metrics"))
+	t.Equal(prom.status, 200)
+	t.Assert(
+		String.FromBytes(prom.body.AsSlice()).Contains("lin_edge_http_requests_total"),
+		"prometheus metric missing",
+	)
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS && BuildTarget.HAS_FS)
+@Test
+pub fun TestEndToEndTcpKeepAliveProxyAndStatic(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let sampleContent = "Hello from lin-edge static server! " +
+		"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" +
+		"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" +
+		"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	_ = fs.WriteText(dir + "/hello.txt", sampleContent)
+
+	// Start a tiny loopback origin server returning a counter header.
+	let originAddr = match net.SocketAddr.Parse("127.0.0.1:0") {
+		.Some(a) => a
+		.None => return
+	}
+	var originLn = match net.TcpListener.Listen(originAddr) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let originPort = originLn.Port() as I64
+	let originStop = box atomic.Bool.New(false)
+	let originHits = box atomic.I64.New(0)
+	_ = spawn {
+		for !(*originStop).Load() {
+			match originLn.Accept() {
+				.Ok(s0) => {
+					var s = s0
+					let buf = List[U8].WithCapacity(1024)
+					_ = s.Read(buf, 4096)
+					let n = (*originHits).FetchAdd(1) + 1
+					let body = "origin-hit-" + n.ToString()
+					let raw = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: max-age=30\r\nContent-Length: " +
+						body.Len().ToString() + "\r\nConnection: close\r\n\r\n" + body
+					_ = s.Write(raw.Bytes())
+					s.Close()
+				}
+				.Err(_) => break
+			}
+		}
+	}
+	defer {
+		(*originStop).Store(true)
+		originLn.Close()
+	}
+
+	var cfg = EdgeConfig.Default()
+	cfg.staticDir = dir
+	cfg.allowLoopbackUpstreams = true
+	cfg.upstreams = [
+		UpstreamPoolConfig{
+			name: "origin"
+			policy: .WeightedRoundRobin
+			targets: [UpstreamTarget{ host: "127.0.0.1"; port: originPort; weight: 1 }]
+		},
+	]
+	cfg.routes = [
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/api/"
+			target: .Upstream("origin")
+			cacheTtlSec: 30
+		},
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/"
+			target: .Static
+			cacheTtlSec: 60
+		},
+	]
+	let eng = match EdgeEngine.New(cfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let srv = match EdgeServer.Bind(eng, "127.0.0.1:0") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	srv.StartBackground()
+	defer srv.Shutdown()
+
+	let edgeAddr = match net.SocketAddr.Parse("127.0.0.1:" + (srv.Port() as I64).ToString()) {
+		.Some(a) => a
+		.None => return
+	}
+
+	// Send 2 sequential HTTP/1.1 Keep-Alive requests on ONE TCP connection: MISS -> HIT!
+	var conn = match net.TcpStream.Connect(edgeAddr) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer conn.Close()
+	conn.SetReadTimeout(time.Duration.FromMillis(3000))
+	let req1 = "GET /api/item HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+	_ = conn.Write(req1.Bytes())
+	let rbuf1 = List[U8].WithCapacity(1024)
+	_ = conn.Read(rbuf1, 4096)
+	let s1 = String.FromBytes(rbuf1.AsSlice())
+	t.Assert(
+		s1.Contains("200 OK") && s1.Contains("X-Cache: MISS") && s1.Contains("origin-hit-1"),
+		"first proxy request must be MISS: " + s1,
+	)
+
+	let req2 = "GET /api/item HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+	_ = conn.Write(req2.Bytes())
+	let rbuf2 = List[U8].WithCapacity(1024)
+	_ = conn.Read(rbuf2, 4096)
+	let s2 = String.FromBytes(rbuf2.AsSlice())
+	t.Assert(
+		s2.Contains("200 OK") && s2.Contains("X-Cache: HIT") && s2.Contains("origin-hit-1"),
+		"second proxy request must be HIT: " + s2,
+	)
+	t.Equal((*originHits).Load(), 1, "cached proxy response must not hit origin twice")
+
+	// Raw TCP CL.TE smuggling packet must receive 400!
+	var badConn = match net.TcpStream.Connect(edgeAddr) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+	defer badConn.Close()
+	badConn.SetReadTimeout(time.Duration.FromMillis(2000))
+	let smuggle = "POST /api/item HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+	_ = badConn.Write(smuggle.Bytes())
+	let badResp = List[U8].WithCapacity(512)
+	_ = badConn.Read(badResp, 2048)
+	t.Assert(String.FromBytes(badResp.AsSlice()).Contains("400 Bad Request"), "smuggling packet must return 400")
+}
