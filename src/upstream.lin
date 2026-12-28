@@ -273,8 +273,54 @@ pub fun BuildUpstreamRequestBytes(req: EdgeRequest, upstreamHostPort: String) ->
 	out
 }
 
-/// Parses an HTTP/1.1 upstream response buffer into `EdgeResponse`, stripping hop-by-hop headers.
-pub fun ParseUpstreamResponse(raw: Slice[U8]) -> EdgeResponse ! EdgeError {
+fun DecodeChunkedBody(raw: Slice[U8], maxResponseBytes: I64) -> List[U8] ! EdgeError {
+	let out = List[U8].WithCapacity(256)
+	let total = raw.Len()
+	var cur: I64 = 0
+	var chunks: I64 = 0
+	for true {
+		let szEnd = FindCrlfFrom(raw, cur)
+		if szEnd < 0 {
+			return .Err(EdgeError.New(.UpstreamError, "truncated upstream chunked size line"))
+		}
+		let szLine = String.FromBytes(raw[cur..szEnd]).Trim()
+		let szTok = match szLine.IndexOf(";") {
+			.Some(semi) => szLine.Slice(0, semi).Trim()
+			.None => szLine
+		}
+		let chunkSz = match ParseHexI64(szTok) {
+			.Some(n) => n
+			.None => return .Err(EdgeError.New(.UpstreamError, "invalid upstream chunked size"))
+		}
+		cur = szEnd + 2
+		if chunkSz == 0 {
+			if total - cur < 2 || raw[cur] != b'\r' || raw[cur + 1] != b'\n' {
+				return .Err(EdgeError.New(.UpstreamError, "malformed upstream chunked terminator"))
+			}
+			return .Ok(out)
+		}
+		chunks += 1
+		if chunks > 16384 {
+			return .Err(EdgeError.New(.UpstreamError, "upstream chunked response exceeded chunk limit"))
+		}
+		if maxResponseBytes - out.Len() < chunkSz {
+			return .Err(EdgeError.New(.PayloadTooLarge, "upstream chunked response exceeds maxResponseBytes"))
+		}
+		if total - cur < chunkSz + 2 {
+			return .Err(EdgeError.New(.UpstreamError, "truncated upstream chunked payload"))
+		}
+		out.AppendSlice(raw[cur..cur + chunkSz])
+		if raw[cur + chunkSz] != b'\r' || raw[cur + chunkSz + 1] != b'\n' {
+			return .Err(EdgeError.New(.UpstreamError, "missing CRLF after upstream chunk payload"))
+		}
+		cur += chunkSz + 2
+	}
+	.Ok(out)
+}
+
+/// Parses an HTTP/1.1 upstream response buffer into `EdgeResponse`, decoding `Transfer-Encoding: chunked`
+/// when present, stripping hop-by-hop headers, and enforcing `maxResponseBytes`.
+pub fun ParseUpstreamResponse(raw: Slice[U8], maxResponseBytes: I64) -> EdgeResponse ! EdgeError {
 	let hdrEnd = bytes.FindBytesSlice(raw, "\r\n\r\n".Bytes())
 	if hdrEnd < 0 {
 		return .Err(EdgeError.New(.UpstreamError, "incomplete upstream HTTP response"))
@@ -298,6 +344,9 @@ pub fun ParseUpstreamResponse(raw: Slice[U8]) -> EdgeResponse ! EdgeError {
 		.None => return .Err(EdgeError.New(.UpstreamError, "invalid upstream status code"))
 	}
 	let headers: Map[String, String] = [:]
+	var isChunked = false
+	var seenTe = false
+	var seenCl = false
 	var pos = lineEnd + 2
 	for pos < hdrEnd {
 		let nextEnd = FindCrlfFrom(raw, pos)
@@ -309,6 +358,21 @@ pub fun ParseUpstreamResponse(raw: Slice[U8]) -> EdgeResponse ! EdgeError {
 			let name = line.Slice(0, col).Trim()
 			let lower = name.ToAsciiLower()
 			let val = line.Slice(col + 1, line.Len()).Trim()
+			if lower == "transfer-encoding" {
+				if seenCl {
+					return .Err(EdgeError.New(.UpstreamError, "ambiguous upstream CL+TE response rejected"))
+				}
+				if seenTe || val.ToAsciiLower() != "chunked" {
+					return .Err(EdgeError.New(.UpstreamError, "unsupported upstream Transfer-Encoding rejected"))
+				}
+				seenTe = true
+				isChunked = true
+			} else if lower == "content-length" {
+				if seenTe {
+					return .Err(EdgeError.New(.UpstreamError, "ambiguous upstream TE+CL response rejected"))
+				}
+				seenCl = true
+			}
 			if !IsHopByHopHeader(lower) && lower != "content-length" {
 				headers.Set(name, val)
 			}
@@ -316,10 +380,18 @@ pub fun ParseUpstreamResponse(raw: Slice[U8]) -> EdgeResponse ! EdgeError {
 		pos = nextEnd + 2
 	}
 	let bodyStart = hdrEnd + 4
-	let bodyLen = raw.Len() - bodyStart
-	let body = List[U8].WithCapacity(bodyLen)
-	if bodyLen > 0 {
-		body.AppendSlice(raw[bodyStart..raw.Len()])
+	let bodySlice = raw[bodyStart..raw.Len()]
+	let body = if isChunked {
+		try DecodeChunkedBody(bodySlice, maxResponseBytes)
+	} else {
+		if bodySlice.Len() > maxResponseBytes {
+			return .Err(EdgeError.New(.PayloadTooLarge, "upstream response exceeds maxResponseBytes"))
+		}
+		let b = List[U8].WithCapacity(bodySlice.Len())
+		if bodySlice.Len() > 0 {
+			b.AppendSlice(bodySlice)
+		}
+		b
 	}
 	.Ok(EdgeResponse{
 		status: status
@@ -403,5 +475,5 @@ fun ForwardOnceTcp(addrStr: String, req: EdgeRequest, maxResponseBytes: I64) -> 
 			.Err(_) => break
 		}
 	}
-	ParseUpstreamResponse(respBuf.AsSlice())
+	ParseUpstreamResponse(respBuf.AsSlice(), maxResponseBytes)
 }

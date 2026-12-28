@@ -440,10 +440,26 @@ pub fun TestEndToEndTcpKeepAliveProxyAndStatic(t: ^testing.Test) {
 					var s = s0
 					let buf = List[U8].WithCapacity(1024)
 					_ = s.Read(buf, 4096)
+					let reqTxt = String.FromBytes(buf.AsSlice())
+					let isHeadReq = reqTxt.StartsWith("HEAD ")
+					var xffVal = ""
+					let reqLines = reqTxt.Split("\r\n")
+					var li: I64 = 0
+					for li < reqLines.Len() {
+						if reqLines[li].ToAsciiLower().StartsWith("x-forwarded-for:") {
+							xffVal = reqLines[li].Slice(16, reqLines[li].Len()).Trim()
+						}
+						li += 1
+					}
 					let n = (*originHits).FetchAdd(1) + 1
-					let body = "origin-hit-" + n.ToString()
-					let raw = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: max-age=30\r\nContent-Length: " +
-						body.Len().ToString() + "\r\nConnection: close\r\n\r\n" + body
+					let body = if isHeadReq {
+						""
+					} else {
+						"origin-hit-" + n.ToString()
+					}
+					let raw = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: max-age=30\r\nX-Origin-Xff: " +
+						xffVal + "\r\nContent-Length: " + body.Len().ToString() +
+						"\r\nConnection: close\r\n\r\n" + body
 					_ = s.Write(raw.Bytes())
 					s.Close()
 				}
@@ -518,8 +534,9 @@ pub fun TestEndToEndTcpKeepAliveProxyAndStatic(t: ^testing.Test) {
 	_ = conn.Read(rbuf1, 4096)
 	let s1 = String.FromBytes(rbuf1.AsSlice())
 	t.Assert(
-		s1.Contains("200 OK") && s1.Contains("X-Cache: MISS") && s1.Contains("origin-hit-1"),
-		"first proxy request must be MISS: " + s1,
+		s1.Contains("200 OK") && s1.Contains("X-Cache: MISS") && s1.Contains("origin-hit-1") &&
+			s1.Contains("X-Origin-Xff: 127.0.0.1"),
+		"first proxy request must be MISS with real peer XFF: " + s1,
 	)
 
 	let req2 = "GET /api/item HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
@@ -545,4 +562,133 @@ pub fun TestEndToEndTcpKeepAliveProxyAndStatic(t: ^testing.Test) {
 	let badResp = List[U8].WithCapacity(512)
 	_ = badConn.Read(badResp, 2048)
 	t.Assert(String.FromBytes(badResp.AsSlice()).Contains("400 Bad Request"), "smuggling packet must return 400")
+
+	// HEAD before GET must NOT poison the cache with an empty 200 body!
+	var headConn = match net.TcpStream.Connect(edgeAddr) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+	defer headConn.Close()
+	headConn.SetReadTimeout(time.Duration.FromMillis(3000))
+	let headReq = "HEAD /api/head-first HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+	_ = headConn.Write(headReq.Bytes())
+	let headRespBuf = List[U8].WithCapacity(512)
+	_ = headConn.Read(headRespBuf, 2048)
+	let headStr = String.FromBytes(headRespBuf.AsSlice())
+	t.Assert(headStr.Contains("200 OK") && headStr.Contains("X-Cache: MISS"), "HEAD miss expected: " + headStr)
+
+	let getAfterHead = "GET /api/head-first HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+	_ = headConn.Write(getAfterHead.Bytes())
+	let getRespBuf = List[U8].WithCapacity(1024)
+	_ = headConn.Read(getRespBuf, 4096)
+	let getStr = String.FromBytes(getRespBuf.AsSlice())
+	t.Assert(
+		getStr.Contains("200 OK") && getStr.Contains("origin-hit-"),
+		"GET after HEAD must return full body, not poisoned empty body: " + getStr,
+	)
+}
+
+@Test
+pub fun TestVerifierHardeningSsrfChunkedAndBoundedL2(t: ^testing.Test) {
+	// 1. Expanded IPv4-mapped IPv6, 2/3-part IPv4 shorthand, zone IDs, NAT64, malformed IPv6 fail-closed.
+	let ssrfVectors: List[String] = [
+		"0:0:0:0:0:ffff:127.0.0.1",
+		"0000:0000:0000:0000:0000:ffff:7f00:0001",
+		"127.1",
+		"127.0.1",
+		"169.254.43518",
+		"10.1",
+		"192.168.1",
+		"fe80::1%eth0",
+		"::1%lo0",
+		"[fe80::1%en0]",
+		"64:ff9b::127.0.0.1",
+		"64:ff9b::169.254.169.254",
+		"2001:db8:::1",
+		"not::valid::ipv6",
+	]
+	var i: I64 = 0
+	for i < ssrfVectors.Len() {
+		let host = ssrfVectors[i]
+		match ValidateUpstreamHost(host, false) {
+			.Ok(_) => t.Fail("SSRF bypass vector must be blocked: " + host)
+			.Err(e) => t.Assert(e.kind == .SsrfBlocked, "expected SsrfBlocked for " + host)
+		}
+		i += 1
+	}
+	// Public canonical IPv6 remains permitted.
+	match ValidateUpstreamHost("2606:4700:4700::1111", false) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("public IPv6 should be allowed: " + e.ToString())
+	}
+
+	// 2. Unfinished chunked small-chunk flooding must fail fast with PayloadTooLarge.
+	let floodSb = StringBuilder.WithCapacity(8192)
+	floodSb.Append("POST /upload HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n")
+	var k: I64 = 0
+	for k < 1200 {
+		floodSb.Append("1\r\na\r\n")
+		k += 1
+	}
+	match ParseHttp1Request(floodSb.Build().Bytes(), 1024, "198.51.100.1") {
+		.Err(e) => t.Assert(e.kind == .PayloadTooLarge, "unfinished chunk flood must return PayloadTooLarge")
+		.Ok(_) => t.Fail("unfinished chunk flood must not succeed or buffer indefinitely")
+	}
+
+	// 3. Upstream chunked response decoding + malformed/CL+TE rejection + maxResponseBytes cap.
+	let rawChunked = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n"
+	match ParseUpstreamResponse(rawChunked.Bytes(), 4096) {
+		.Ok(r) => {
+			t.Equal(r.status, 200, "chunked upstream status")
+			t.Equal(String.FromBytes(r.body.AsSlice()), "hello world", "chunked body must be decoded cleanly")
+			t.Assert(!r.headers.Has("Transfer-Encoding"), "Transfer-Encoding must be stripped")
+		}
+		.Err(e) => t.Fail("valid chunked upstream response failed: " + e.ToString())
+	}
+	// Truncated chunked upstream response must fail.
+	let badChunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel"
+	match ParseUpstreamResponse(badChunked.Bytes(), 4096) {
+		.Ok(_) => t.Fail("truncated chunked upstream response must fail")
+		.Err(e) => t.Assert(e.kind == .UpstreamError, "expected UpstreamError for truncated chunk")
+	}
+	// Oversized chunked upstream response must fail with PayloadTooLarge.
+	match ParseUpstreamResponse(rawChunked.Bytes(), 8) {
+		.Ok(_) => t.Fail("oversized chunked upstream response must fail")
+		.Err(e) => t.Assert(e.kind == .PayloadTooLarge, "expected PayloadTooLarge for oversized chunk")
+	}
+	// Ambiguous upstream CL + TE must fail.
+	let ambigResp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+	match ParseUpstreamResponse(ambigResp.Bytes(), 4096) {
+		.Ok(_) => t.Fail("ambiguous CL+TE upstream response must fail")
+		.Err(e) => t.Assert(e.kind == .UpstreamError, "expected UpstreamError for CL+TE response")
+	}
+
+	// 4. Bounded L2 `l2Index` and backing `MemPageIo` page recycling under overwrites + churn.
+	let cache = match CdnCache.New(65536) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let payload = List[U8].WithCapacity(64)
+	payload.AppendSlice("bounded-l2-cache-payload-bytes".Bytes())
+	var ov: I64 = 0
+	for ov < 150 {
+		cache.Put("hot-key", 200, "text/plain", payload, 60, 1000 + ov)
+		ov += 1
+	}
+	t.Equal(cache.L2EntryCount(), 1, "150 overwrites of same key must keep 1 L2 entry")
+	t.Equal(cache.L2BackingPageCount(), 1, "150 overwrites of same key must reuse 1 backing page")
+
+	var u: I64 = 0
+	for u < 160 {
+		cache.Put("unique-key-" + u.ToString(), 200, "text/plain", payload, 60, 2000 + u)
+		u += 1
+	}
+	t.Assert(cache.L2EntryCount() <= 64, "L2 index must be bounded <= 64, got " + cache.L2EntryCount().ToString())
+	t.Assert(
+		cache.L2BackingPageCount() <= 64,
+		"L2 backing pages must be bounded <= 64, got " + cache.L2BackingPageCount().ToString(),
+	)
 }

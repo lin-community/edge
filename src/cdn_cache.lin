@@ -128,11 +128,14 @@ pub fun ParseByteRange(rangeHeader: String, totalLen: I64) -> ?struct(I64, I64) 
 	.Ok(.Some(.(start, endInc)))
 }
 
+const L2_MAX_ENTRIES: I64 = 64
+
 struct L2Meta {
 	status: I64
 	contentType: String
 	etag: String
 	expiresAtMs: I64
+	lastAccessTick: I64
 	pageId: I64
 	crc32c: U32
 	payloadLen: I64
@@ -144,6 +147,7 @@ struct CdnCacheState {
 	tick: I64
 	entries: Map[String, CachedEntry]
 	l2Index: Map[String, L2Meta]
+	l2FreePages: List[I64]
 	l2Io: storage_kit.MemPageIo
 	l2Pool: storage_kit.PageCache[storage_kit.MemPageIo]
 	l2Scratch: List[U8]
@@ -167,7 +171,7 @@ def CdnCache {
 			.Ok(m) => m
 			.Err(e) => return .Err(EdgeError.New(.CacheError, e.ToString()))
 		}
-		let pool = match storage_kit.PageCache.New(memIo, 64) {
+		let pool = match storage_kit.PageCache.New(memIo, L2_MAX_ENTRIES) {
 			.Ok(p) => p
 			.Err(e) => return .Err(EdgeError.New(.CacheError, e.ToString()))
 		}
@@ -180,6 +184,7 @@ def CdnCache {
 				tick: 0
 				entries: [:]
 				l2Index: [:]
+				l2FreePages: []
 				l2Io: memIo
 				l2Pool: pool
 				l2Scratch: scratch
@@ -191,6 +196,63 @@ def CdnCache {
 			}
 			lock: EdgeLock.New()
 		})
+	}
+
+	fun EvictL2OneLocked(st: ^CdnCacheState, nowMs: I64) -> ?I64 {
+		var victimKey = ""
+		var minTick: I64 = 0x7FFFFFFFFFFFFFFF
+		for k in (*st).l2Index.Keys() {
+			if let .Some(m) = (*st).l2Index.Get(k) {
+				if nowMs > m.expiresAtMs {
+					victimKey = k
+					break
+				}
+				if m.lastAccessTick < minTick {
+					minTick = m.lastAccessTick
+					victimKey = k
+				}
+			}
+		}
+		if victimKey.Len() == 0 {
+			return .None
+		}
+		if let .Some(m) = (*st).l2Index.Get(victimKey) {
+			_ = (*st).l2Index.Delete(victimKey)
+			return .Some(m.pageId)
+		}
+		.None
+	}
+
+	fun AcquireL2PageLocked(st: ^CdnCacheState, existingPageId: I64, nowMs: I64) -> ?storage_kit.PageHandle {
+		if existingPageId >= 0 {
+			return match (*st).l2Pool.FetchPage(existingPageId) {
+				.Ok(h) => .Some(h)
+				.Err(_) => .None
+			}
+		}
+		if (*st).l2FreePages.Len() > 0 {
+			let pid = (*st).l2FreePages[(*st).l2FreePages.Len() - 1]
+			_ = (*st).l2FreePages.Pop()
+			return match (*st).l2Pool.FetchPage(pid) {
+				.Ok(h) => .Some(h)
+				.Err(_) => .None
+			}
+		}
+		if (*st).l2Index.Len() >= L2_MAX_ENTRIES {
+			match CdnCache.EvictL2OneLocked(st, nowMs) {
+				.Some(evictedPid) => {
+					return match (*st).l2Pool.FetchPage(evictedPid) {
+						.Ok(h) => .Some(h)
+						.Err(_) => .None
+					}
+				}
+				.None => return .None
+			}
+		}
+		match (*st).l2Pool.NewPage() {
+			.Ok(h) => .Some(h)
+			.Err(_) => .None
+		}
 	}
 
 	fun EvictLruOneLocked(st: ^CdnCacheState) -> Bool {
@@ -241,40 +303,49 @@ def CdnCache {
 				break
 			}
 		}
-		// Persist small/medium objects to L2 `storage-kit` 4KB page cache with CRC32C header.
+		// Persist small/medium objects to bounded L2 `storage-kit` 4KB page cache (reusing pages).
+		(*st).tick += 1
+		let accessTick = (*st).tick
+		var existingL2Page: I64 = -1
+		if let .Some(oldL2) = (*st).l2Index.Get(key) {
+			existingL2Page = oldL2.pageId
+		}
 		var pageId: I64 = -1
 		if n <= L2_MAX_PAYLOAD_PER_PAGE {
-			match (*st).l2Pool.NewPage() {
-				.Ok(h) => {
-					let frameBuf = List[U8].WithCapacity(8 + n)
-					storage_kit.AppendU32LE(frameBuf, n as U32)
-					storage_kit.AppendU32LE(frameBuf, crc)
-					frameBuf.AppendSlice(body.AsSlice())
-					match (*st).l2Pool.WriteFrameAt(h.frameId, 0, frameBuf.AsSlice()) {
-						.Ok(_) => {
-							_ = (*st).l2Pool.Unpin(h.pageId, true)
-							_ = (*st).l2Pool.FlushPage(h.pageId)
-							pageId = h.pageId
-							(*st).l2Index.Set(key, L2Meta{
-								status: status
-								contentType: contentType
-								etag: etag
-								expiresAtMs: nowMs + ttlSec * 1000
-								pageId: pageId
-								crc32c: crc
-								payloadLen: n
-							})
-						}
-						.Err(_) => {
-							_ = (*st).l2Pool.Unpin(h.pageId, false)
+			if let .Some(h) = CdnCache.AcquireL2PageLocked(st, existingL2Page, nowMs) {
+				let frameBuf = List[U8].WithCapacity(8 + n)
+				storage_kit.AppendU32LE(frameBuf, n as U32)
+				storage_kit.AppendU32LE(frameBuf, crc)
+				frameBuf.AppendSlice(body.AsSlice())
+				match (*st).l2Pool.WriteFrameAt(h.frameId, 0, frameBuf.AsSlice()) {
+					.Ok(_) => {
+						_ = (*st).l2Pool.Unpin(h.pageId, true)
+						_ = (*st).l2Pool.FlushPage(h.pageId)
+						pageId = h.pageId
+						(*st).l2Index.Set(key, L2Meta{
+							status: status
+							contentType: contentType
+							etag: etag
+							expiresAtMs: nowMs + ttlSec * 1000
+							lastAccessTick: accessTick
+							pageId: pageId
+							crc32c: crc
+							payloadLen: n
+						})
+					}
+					.Err(_) => {
+						_ = (*st).l2Pool.Unpin(h.pageId, false)
+						if existingL2Page < 0 {
+							(*st).l2FreePages.Push(h.pageId)
 						}
 					}
 				}
-				.Err(_) => {}
 			}
+		} else if existingL2Page >= 0 {
+			_ = (*st).l2Index.Delete(key)
+			(*st).l2FreePages.Push(existingL2Page)
 		}
 
-		(*st).tick += 1
 		let bodyCopy = List[U8].WithCapacity(n)
 		bodyCopy.AppendSlice(body.AsSlice())
 		(*st).entries.Set(key, CachedEntry{
@@ -283,7 +354,7 @@ def CdnCache {
 			etag: etag
 			body: bodyCopy
 			expiresAtMs: nowMs + ttlSec * 1000
-			lastAccessTick: (*st).tick
+			lastAccessTick: accessTick
 			l2PageId: pageId
 			l2Crc32c: crc
 		})
@@ -314,6 +385,7 @@ def CdnCache {
 		if let .Some(meta) = (*st).l2Index.Get(key) {
 			if nowMs > meta.expiresAtMs {
 				_ = (*st).l2Index.Delete(key)
+				(*st).l2FreePages.Push(meta.pageId)
 				(*st).misses += 1
 				return .None
 			}
@@ -326,6 +398,7 @@ def CdnCache {
 							storedLen > L2_MAX_PAYLOAD_PER_PAGE || storedCrc != meta.crc32c {
 						(*st).l2CorruptDetected += 1
 						_ = (*st).l2Index.Delete(key)
+						(*st).l2FreePages.Push(meta.pageId)
 						(*st).misses += 1
 						return .None
 					}
@@ -334,9 +407,14 @@ def CdnCache {
 					if actualCrc != meta.crc32c {
 						(*st).l2CorruptDetected += 1
 						_ = (*st).l2Index.Delete(key)
+						(*st).l2FreePages.Push(meta.pageId)
 						(*st).misses += 1
 						return .None
 					}
+					(*st).tick += 1
+					var refreshed = meta
+					refreshed.lastAccessTick = (*st).tick
+					(*st).l2Index.Set(key, refreshed)
 					let restored = List[U8].WithCapacity(storedLen)
 					restored.AppendSlice(payloadSlice)
 					(*st).l2Hits += 1
@@ -354,12 +432,27 @@ def CdnCache {
 				.Err(_) => {
 					(*st).l2CorruptDetected += 1
 					_ = (*st).l2Index.Delete(key)
+					(*st).l2FreePages.Push(meta.pageId)
 				}
 			}
 		}
 
 		(*st).misses += 1
 		.None
+	}
+
+	/// Returns the number of entries currently indexed in L2 (bounded by `L2_MAX_ENTRIES`).
+	pub fun L2EntryCount(self) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).l2Index.Len()
+	}
+
+	/// Returns the number of backing 4KB pages allocated in L2 `MemPageIo` (bounded by `L2_MAX_ENTRIES`).
+	pub fun L2BackingPageCount(self) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).l2Io.PageCount()
 	}
 
 	/// Evicts an entry from L1 only (leaving L2 intact) — used by tests to verify L2 fallback & tamper detection.

@@ -443,10 +443,18 @@ pub fun ParseHttp1Request(raw: Slice[U8], maxBodyBytes: I64, clientIp: String) -
 	var consumed = bodyStart
 
 	if isChunked {
+		let maxChunkWire = maxBodyBytes * 2 + 4096
+		if total - bodyStart > maxChunkWire {
+			return .Err(EdgeError.New(.PayloadTooLarge, "chunked request exceeds raw framing budget"))
+		}
 		var cur = bodyStart
+		var chunkCount: I64 = 0
 		for true {
 			let szEnd = FindCrlfFrom(raw, cur)
 			if szEnd < 0 {
+				if total - cur > 64 {
+					return .Err(EdgeError.New(.SmugglingBlocked, "oversized chunk size line"))
+				}
 				return .Ok(.None)
 			}
 			let szLine = String.FromBytes(raw[cur..szEnd]).Trim()
@@ -470,6 +478,10 @@ pub fun ParseHttp1Request(raw: Slice[U8], maxBodyBytes: I64, clientIp: String) -
 				}
 				consumed = cur + 2
 				break
+			}
+			chunkCount += 1
+			if chunkCount > 8192 {
+				return .Err(EdgeError.New(.PayloadTooLarge, "chunked request exceeds maximum chunk count"))
 			}
 			if maxBodyBytes - body.Len() < chunkSz {
 				return .Err(EdgeError.New(.PayloadTooLarge, "chunked body exceeds maxBodyBytes"))
@@ -657,8 +669,9 @@ fun ParseIpv4Part(s: String) -> ?U64 {
 	}
 }
 
-/// Parses IPv4 literals including dotted-quad, octal (`0177.0.0.1`), hex (`0x7f000001`),
-/// and packed integer (`2130706433`) encodings into a 32-bit network-order `U32`.
+/// Parses IPv4 literals including 1/2/3/4-part POSIX `inet_aton` shorthands (`127.1`, `127.0.1`,
+/// `169.254.43518`), octal (`0177.0.0.1`), hex (`0x7f000001`), and packed integer (`2130706433`)
+/// encodings into a 32-bit network-order `U32`.
 fun TryParseIpv4Literal(host: String) -> ?U32 {
 	let parts = host.Split(".")
 	let k = parts.Len()
@@ -671,6 +684,38 @@ fun TryParseIpv4Literal(host: String) -> ?U32 {
 			}
 			.None => return .None
 		}
+	}
+	if k == 2 {
+		let a = match ParseIpv4Part(parts[0]) {
+			.Some(v) => v
+			.None => return .None
+		}
+		let b = match ParseIpv4Part(parts[1]) {
+			.Some(v) => v
+			.None => return .None
+		}
+		if a > 255u64 || b > 0xFFFFFFu64 {
+			return .None
+		}
+		return .Some(((a << 24u64) | b) as U32)
+	}
+	if k == 3 {
+		let a = match ParseIpv4Part(parts[0]) {
+			.Some(v) => v
+			.None => return .None
+		}
+		let b = match ParseIpv4Part(parts[1]) {
+			.Some(v) => v
+			.None => return .None
+		}
+		let c = match ParseIpv4Part(parts[2]) {
+			.Some(v) => v
+			.None => return .None
+		}
+		if a > 255u64 || b > 255u64 || c > 0xFFFFu64 {
+			return .None
+		}
+		return .Some(((a << 24u64) | (b << 16u64) | c) as U32)
 	}
 	if k == 4 {
 		let a = match ParseIpv4Part(parts[0]) {
@@ -697,6 +742,101 @@ fun TryParseIpv4Literal(host: String) -> ?U32 {
 	.None
 }
 
+fun ParseIpv6Half(seg: String, allowIpv4Tail: Bool) -> ?List[U16] {
+	let out: List[U16] = []
+	if seg.Len() == 0 {
+		return .Some(out)
+	}
+	let toks = seg.Split(":")
+	var i: I64 = 0
+	for i < toks.Len() {
+		let t = toks[i]
+		if t.Len() == 0 {
+			return .None
+		}
+		if t.Contains(".") {
+			if !allowIpv4Tail || i != toks.Len() - 1 {
+				return .None
+			}
+			match TryParseIpv4Literal(t) {
+				.Some(v4) => {
+					out.Push(((v4 >> 16u32) & 0xFFFFu32) as U16)
+					out.Push((v4 & 0xFFFFu32) as U16)
+				}
+				.None => return .None
+			}
+		} else {
+			if t.Len() > 4 {
+				return .None
+			}
+			match ParseHexI64(t) {
+				.Some(v) => if v >= 0 && v <= 0xFFFF {
+					out.Push(v as U16)
+				} else {
+					return .None
+				}
+				.None => return .None
+			}
+		}
+		i += 1
+	}
+	.Some(out)
+}
+
+/// Canonicalizes any valid IPv6 literal (compressed `::`, full 8-group, or embedded IPv4 tail)
+/// into 8 network-order 16-bit groups. Returns `.None` for malformed literals.
+fun TryParseIpv6Canonical(host: String) -> ?Array[U16, 8] {
+	var groups = Array[U16, 8].Zero()
+	match host.IndexOf("::") {
+		.Some(dc) => {
+			let leftStr = host.Slice(0, dc)
+			let rightStr = host.Slice(dc + 2, host.Len())
+			// Reject multiple `::` sequences.
+			if rightStr.Contains("::") {
+				return .None
+			}
+			let left = match ParseIpv6Half(leftStr, false) {
+				.Some(l) => l
+				.None => return .None
+			}
+			let right = match ParseIpv6Half(rightStr, true) {
+				.Some(r) => r
+				.None => return .None
+			}
+			if left.Len() + right.Len() >= 8 {
+				return .None
+			}
+			var i: I64 = 0
+			for i < left.Len() {
+				groups[i] = left[i]
+				i += 1
+			}
+			let rightStart = 8 - right.Len()
+			var j: I64 = 0
+			for j < right.Len() {
+				groups[rightStart + j] = right[j]
+				j += 1
+			}
+			.Some(groups)
+		}
+		.None => {
+			let all = match ParseIpv6Half(host, true) {
+				.Some(a) => a
+				.None => return .None
+			}
+			if all.Len() != 8 {
+				return .None
+			}
+			var i: I64 = 0
+			for i < 8 {
+				groups[i] = all[i]
+				i += 1
+			}
+			.Some(groups)
+		}
+	}
+}
+
 fun CheckIpv4Ssrf(ip: U32, allowLoopback: Bool) -> Unit ! EdgeError {
 	let o0 = ((ip >> 24u32) & 0xFFu32) as I64
 	let o1 = ((ip >> 16u32) & 0xFFu32) as I64
@@ -716,7 +856,8 @@ fun CheckIpv4Ssrf(ip: U32, allowLoopback: Bool) -> Unit ! EdgeError {
 
 /// Validates an upstream host string against SSRF rules. Blocks RFC1918, loopback (`127.0.0.0/8`,
 /// `::1`, `localhost`), link-local / cloud metadata (`169.254.169.254`, `fe80::/10`), ULA (`fc00::/7`),
-/// IPv4-mapped IPv6 (`::ffff:127.0.0.1`, `::ffff:7f00:1`), and octal/hex/integer IPv4 bypasses.
+/// IPv4-mapped/compatible/NAT64 IPv6 (compressed or full-expanded, with or without `%zone`),
+/// and 1/2/3/4-part decimal/octal/hex IPv4 bypasses.
 pub fun ValidateUpstreamHost(rawHost: String, allowLoopback: Bool) -> Unit ! EdgeError {
 	var host = rawHost.Trim().ToAsciiLower()
 	if host.Len() == 0 || host.Contains("\0") {
@@ -725,6 +866,13 @@ pub fun ValidateUpstreamHost(rawHost: String, allowLoopback: Bool) -> Unit ! Edg
 	if host.StartsWith("[") && host.EndsWith("]") {
 		host = host.Slice(1, host.Len() - 1)
 	}
+	// Strip RFC 6874 IPv6 zone identifier (`fe80::1%eth0`, `::1%lo0`) before canonical parsing.
+	if let .Some(pct) = host.IndexOf("%") {
+		host = host.Slice(0, pct)
+		if host.Len() == 0 {
+			return .Err(EdgeError.New(.SsrfBlocked, "empty host before zone identifier"))
+		}
+	}
 	if host == "localhost" || host.EndsWith(".localhost") {
 		if allowLoopback {
 			return .Ok(.())
@@ -732,50 +880,47 @@ pub fun ValidateUpstreamHost(rawHost: String, allowLoopback: Bool) -> Unit ! Edg
 		return .Err(EdgeError.New(.SsrfBlocked, "localhost upstream blocked by SSRF guard"))
 	}
 
-	// Check IPv4 (including decimal/octal/hex obfuscated forms).
+	// Check IPv4 (including 1/2/3/4-part decimal/octal/hex obfuscated forms).
 	if let .Some(v4) = TryParseIpv4Literal(host) {
 		return CheckIpv4Ssrf(v4, allowLoopback)
 	}
 
-	// Check IPv6 literals.
+	// Check IPv6 literals canonically (Fail-Closed on malformed IPv6).
 	if host.Contains(":") {
-		if host == "::1" || host == "0:0:0:0:0:0:0:1" {
+		let g = match TryParseIpv6Canonical(host) {
+			.Some(parsed) => parsed
+			.None => return .Err(EdgeError.New(.SsrfBlocked, "malformed IPv6 upstream literal blocked by SSRF guard"))
+		}
+		let first5Zero = g[0] == 0u16 && g[1] == 0u16 && g[2] == 0u16 && g[3] == 0u16 && g[4] == 0u16
+		// Unspecified `::`
+		if first5Zero && g[5] == 0u16 && g[6] == 0u16 && g[7] == 0u16 {
+			return .Err(EdgeError.New(.SsrfBlocked, "unspecified IPv6 :: blocked by SSRF guard"))
+		}
+		// Loopback `::1`
+		if first5Zero && g[5] == 0u16 && g[6] == 0u16 && g[7] == 1u16 {
 			if allowLoopback {
 				return .Ok(.())
 			}
 			return .Err(EdgeError.New(.SsrfBlocked, "IPv6 loopback ::1 blocked by SSRF guard"))
 		}
-		if host == "::" || host == "0:0:0:0:0:0:0:0" {
-			return .Err(EdgeError.New(.SsrfBlocked, "unspecified IPv6 :: blocked by SSRF guard"))
+		// IPv4-mapped `::ffff:0:0/96` (compressed or full-expanded)
+		if first5Zero && g[5] == 0xFFFFu16 {
+			let v4 = ((g[6] as U32) << 16u32) | (g[7] as U32)
+			return CheckIpv4Ssrf(v4, allowLoopback)
 		}
-		// IPv4-mapped IPv6 (`::ffff:a.b.c.d` or `::ffff:7f00:1`)
-		if host.StartsWith("::ffff:") {
-			let tail = host.Slice(7, host.Len())
-			if let .Some(mappedV4) = TryParseIpv4Literal(tail) {
-				return CheckIpv4Ssrf(mappedV4, allowLoopback)
-			}
-			// Hex pair form `::ffff:7f00:0001`
-			let colonPos = match tail.IndexOf(":") {
-				.Some(idx) => idx
-				.None => return .Err(EdgeError.New(.SsrfBlocked, "unrecognized ::ffff: IPv6 literal blocked"))
-			}
-			let hi = match ParseHexI64(tail.Slice(0, colonPos)) {
-				.Some(v) => v
-				.None => return .Err(EdgeError.New(.SsrfBlocked, "malformed ::ffff: IPv6 literal"))
-			}
-			let lo = match ParseHexI64(tail.Slice(colonPos + 1, tail.Len())) {
-				.Some(v) => v
-				.None => return .Err(EdgeError.New(.SsrfBlocked, "malformed ::ffff: IPv6 literal"))
-			}
-			if hi >= 0 && hi <= 0xFFFF && lo >= 0 && lo <= 0xFFFF {
-				return CheckIpv4Ssrf(((hi << 16) | lo) as U32, allowLoopback)
-			}
-			return .Err(EdgeError.New(.SsrfBlocked, "malformed ::ffff: IPv6 literal"))
+		// Deprecated IPv4-compatible `::a.b.c.d`
+		if first5Zero && g[5] == 0u16 {
+			let v4 = ((g[6] as U32) << 16u32) | (g[7] as U32)
+			return CheckIpv4Ssrf(v4, allowLoopback)
 		}
-		// ULA fc00::/7 (`fc..` / `fd..`) and link-local fe80::/10 (`fe8..`/`fe9..`/`fea..`/`feb..`).
-		if host.StartsWith("fc") || host.StartsWith("fd") || host.StartsWith("fe8") ||
-				host.StartsWith("fe9") || host.StartsWith("fea") || host.StartsWith("feb") {
-			return .Err(EdgeError.New(.SsrfBlocked, "private/link-local IPv6 upstream blocked by SSRF guard"))
+		// NAT64 well-known prefix `64:ff9b::/96`
+		if g[0] == 0x0064u16 && g[1] == 0xFF9Bu16 && g[2] == 0u16 && g[3] == 0u16 && g[4] == 0u16 && g[5] == 0u16 {
+			let v4 = ((g[6] as U32) << 16u32) | (g[7] as U32)
+			return CheckIpv4Ssrf(v4, allowLoopback)
+		}
+		// ULA `fc00::/7`, link-local `fe80::/10`, multicast `ff00::/8`
+		if (g[0] & 0xFE00u16) == 0xFC00u16 || (g[0] & 0xFFC0u16) == 0xFE80u16 || (g[0] & 0xFF00u16) == 0xFF00u16 {
+			return .Err(EdgeError.New(.SsrfBlocked, "private/link-local/multicast IPv6 upstream blocked by SSRF guard"))
 		}
 	}
 	.Ok(.())

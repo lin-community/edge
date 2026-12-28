@@ -245,13 +245,26 @@ def EdgeEngine {
 		}
 		self.metrics.cacheMissesTotal.Inc()
 
-		// Coalesce concurrent identical cache misses via SingleflightGroup!
+		// Prevent HEAD cache poisoning: HEAD may read from cache, but on miss must NEVER
+		// populate the shared GET cache entry with an empty body or join a GET singleflight.
+		if req.method != "GET" {
+			return match ForwardRequestPlatform(pool, req, cfg.maxBodyBytes) {
+				.Ok(r) => {
+					let out = r
+					out.headers.Set("X-Cache", "MISS")
+					out
+				}
+				.Err(_) => EdgeResponse.Text(502, "bad gateway")
+			}
+		}
+
+		// Coalesce concurrent identical GET cache misses via SingleflightGroup!
 		let originResp = self.singleflight.Do(cacheKey) { =>
 			match ForwardRequestPlatform(pool, req, cfg.maxBodyBytes) {
 				.Ok(r) => {
 					let respCc = r.headers.GetOr("Cache-Control", r.headers.GetOr("cache-control", ""))
 					let effTtl = ParseCacheControlTtl(respCc, cacheTtlSec)
-					if r.status == 200 && effTtl > 0 {
+					if req.method == "GET" && r.status == 200 && effTtl > 0 {
 						let ct = r.headers.GetOr(
 							"Content-Type",
 							r.headers.GetOr("content-type", "application/octet-stream"),
@@ -393,14 +406,19 @@ fun HandleTcpConnection(engine: EdgeEngine, stream0: net.TcpStream) {
 	stream.SetReadTimeout(time.Duration.FromMillis(10000))
 	stream.SetWriteTimeout(time.Duration.FromMillis(10000))
 
+	let clientIp = match stream.PeerAddr() {
+		.Ok(addr) => addr.ip.ToString()
+		.Err(_) => "unknown"
+	}
 	let maxBody = engine.configStore.Current().maxBodyBytes
+	let maxRxBytes = MAX_REQUEST_LINE_BYTES + MAX_HEADERS * 256 + maxBody * 2 + 8192
 	let rxBuf = List[U8].WithCapacity(4096)
 	let txBuf = List[U8].WithCapacity(4096)
 	var handled: I64 = 0
 
 	for handled < MAX_KEEPALIVE_REQUESTS {
 		// Try parsing buffered bytes first (pipelined/keep-alive requests).
-		let parsedOpt = match ParseHttp1Request(rxBuf.AsSlice(), maxBody, "127.0.0.1") {
+		let parsedOpt = match ParseHttp1Request(rxBuf.AsSlice(), maxBody, clientIp) {
 			.Ok(opt) => opt
 			.Err(e) => {
 				engine.metrics.blockedTotal.Inc()
@@ -436,6 +454,18 @@ fun HandleTcpConnection(engine: EdgeEngine, stream0: net.TcpStream) {
 				}
 			}
 			.None => {
+				if rxBuf.Len() >= maxRxBytes {
+					engine.metrics.blockedTotal.Inc()
+					txBuf.Clear()
+					SerializeHttp1ResponseInto(
+						txBuf,
+						EdgeResponse.Text(413, "request exceeds framing buffer limit"),
+						false,
+						false,
+					)
+					_ = WriteAllTcp(var stream, txBuf.AsSlice())
+					return
+				}
 				match stream.Read(rxBuf, 16384) {
 					.Ok(n) => {
 						if n == 0 {
