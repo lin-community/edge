@@ -25,6 +25,8 @@ pub struct EdgeEngine {
 	pub fns: FnRuntime
 	pub limiter: resilience.KeyedLimiter
 	pub metrics: EdgeMetrics
+	pub tracer: EdgeTracer
+	pub wsLimits: WebSocketProxyLimits
 }
 
 def EdgeEngine {
@@ -52,6 +54,21 @@ def EdgeEngine {
 			.Err(e) => return .Err(EdgeError.New(.ConfigError, e.ToString()))
 		}
 		let metrics = try EdgeMetrics.New()
+		let tracer = EdgeTracer.New(cfg.serviceName)
+		let wsLimits = WebSocketProxyLimits{
+			idleTimeoutMs: if cfg.wsIdleTimeoutMs > 0 {
+				cfg.wsIdleTimeoutMs
+			} else {
+				15000
+			}
+			maxRelayBytes: if cfg.wsMaxRelayBytes > 0 {
+				cfg.wsMaxRelayBytes
+			} else {
+				16_777_216
+			}
+			maxFrameBytes: 1_048_576
+			chunkBytes: 16384
+		}
 		.Ok(EdgeEngine{
 			configStore: store
 			routes: rt
@@ -63,32 +80,86 @@ def EdgeEngine {
 			fns: FnRuntime.New()
 			limiter: limiter
 			metrics: metrics
+			tracer: tracer
+			wsLimits: wsLimits
 		})
+	}
+
+	/// Resolves the upstream pool (name, pool, routePattern) if `path` matches an `.Upstream` route.
+	pub fun ResolveUpstreamRoute(self, path: String) -> ?struct(String, UpstreamPool, String) {
+		if let .Some(rule) = self.routes.Match(path) {
+			match rule.target {
+				.Upstream(poolName) => if let .Some(pool) = self.pools.Get(poolName) {
+					return .Some(.(poolName, pool, rule.pattern))
+				}
+				_ => {}
+			}
+		}
+		.None
 	}
 
 	/// Processes a single parsed `EdgeRequest` through all edge control-plane & data-plane stages.
 	pub fun HandleRequest(self, req: EdgeRequest) -> EdgeResponse {
+		self.HandleRequestWithProto(req, "http/1.1")
+	}
+
+	/// Processes a single parsed `EdgeRequest` with explicit transport protocol label (`"http/1.1"`,
+	/// `"https"`, `"tlcp"`) and full OpenTelemetry W3C `traceparent` span instrumentation.
+	pub fun HandleRequestWithProto(self, req: EdgeRequest, protocol: String) -> EdgeResponse {
 		let cfg = self.configStore.Current()
 		self.metrics.requestsTotal.Inc()
 
+		// Determine low-cardinality route label upfront for OpenTelemetry span naming.
+		var routeLabel = "/*"
+		if req.path == "/healthz" || req.path == "/metrics" || req.path == "/_edge/dashboard" {
+			routeLabel = req.path
+		} else if req.path.StartsWith("/.well-known/acme-challenge/") {
+			routeLabel = "/.well-known/acme-challenge/:token"
+		} else if req.path.StartsWith("/fn/") {
+			routeLabel = "/fn/:name"
+		} else if let .Some(rule) = self.routes.Match(req.path) {
+			routeLabel = rule.pattern
+		}
+		let effProto = if IsGrpcRequest(req) { "grpc" } else { protocol }
+		let trace = self.tracer.StartRequestSpan(req, routeLabel, effProto)
+		let forwardedProto = if protocol == "https" || protocol == "tlcp" {
+			"https"
+		} else {
+			"http"
+		}
+
+		var cacheStatus = "NONE"
+		var upstreamPoolName = ""
+		var upstreamRetries: I64 = 0
+
 		// 1. Built-in health, ACME HTTP-01, Prometheus /metrics, and loom-ui /_edge/dashboard.
 		if req.path == "/healthz" {
-			return EdgeResponse.Json(200, #"{"status":"ok","service":"lin-edge"}"#)
+			let r = EdgeResponse.Json(200, #"{"status":"ok","service":"lin-edge"}"#)
+			if trace.outboundTraceparent.Len() > 0 {
+				r.headers.Set("traceparent", trace.outboundTraceparent)
+			}
+			self.tracer.FinishRequestSpan(trace, r.status, cacheStatus, upstreamPoolName, 0)
+			return r
 		}
 		if req.path.StartsWith("/.well-known/acme-challenge/") {
 			let token = req.path.Slice(28, req.path.Len())
-			if !IsValidAcmeToken(token) {
+			let r = if !IsValidAcmeToken(token) {
 				self.metrics.blockedTotal.Inc()
-				return EdgeResponse.Text(400, "invalid acme challenge token")
+				EdgeResponse.Text(400, "invalid acme challenge token")
+			} else {
+				match self.acme.Get(token, NowMillis()) {
+					.Some(keyAuth) => EdgeResponse.Text(200, keyAuth)
+					.None => EdgeResponse.Text(404, "acme challenge not found")
+				}
 			}
-			return match self.acme.Get(token, NowMillis()) {
-				.Some(keyAuth) => EdgeResponse.Text(200, keyAuth)
-				.None => EdgeResponse.Text(404, "acme challenge not found")
-			}
+			self.tracer.FinishRequestSpan(trace, r.status, cacheStatus, upstreamPoolName, 0)
+			return r
 		}
 		if req.path == "/metrics" {
 			self.metrics.activeCertEpoch.Set(self.certs.Epoch() as F64)
-			return EdgeResponse.Text(200, self.metrics.RenderText())
+			let r = EdgeResponse.Text(200, self.metrics.RenderText())
+			self.tracer.FinishRequestSpan(trace, r.status, cacheStatus, upstreamPoolName, 0)
+			return r
 		}
 		if req.path == "/_edge/dashboard" {
 			let theme: loom_ui.ThemeMode = if req.query.Contains("theme=light") {
@@ -116,7 +187,12 @@ def EdgeEngine {
 				self.fns.ListStats(),
 			)
 			let resp = EdgeResponse.Html(200, html)
-			return MaybeCompressResponse(resp, req.Header("accept-encoding"), cfg.compressMinBytes)
+			let out = MaybeCompressResponse(resp, req.Header("accept-encoding"), cfg.compressMinBytes)
+			if trace.outboundTraceparent.Len() > 0 {
+				out.headers.Set("traceparent", trace.outboundTraceparent)
+			}
+			self.tracer.FinishRequestSpan(trace, out.status, cacheStatus, upstreamPoolName, 0)
+			return out
 		}
 
 		// 2. Bounded per-client rate limiting (resilience.KeyedLimiter).
@@ -124,6 +200,7 @@ def EdgeEngine {
 			self.metrics.blockedTotal.Inc()
 			let r429 = EdgeResponse.Json(429, #"{"error":"rate limit exceeded"}"#)
 			r429.headers.Set("Retry-After", "1")
+			self.tracer.FinishRequestSpan(trace, 429, cacheStatus, upstreamPoolName, 0)
 			return r429
 		}
 
@@ -132,10 +209,16 @@ def EdgeEngine {
 			let fnName = req.path.Slice(4, req.path.Len())
 			self.metrics.fnCallsTotal.Inc()
 			let fnResp = self.fns.Invoke(fnName, req)
-			return MaybeCompressResponse(fnResp, req.Header("accept-encoding"), cfg.compressMinBytes)
+			let out = MaybeCompressResponse(fnResp, req.Header("accept-encoding"), cfg.compressMinBytes)
+			if trace.outboundTraceparent.Len() > 0 {
+				out.headers.Set("traceparent", trace.outboundTraceparent)
+			}
+			self.tracer.FinishRequestSpan(trace, out.status, cacheStatus, upstreamPoolName, 0)
+			return out
 		}
 
 		// 4. Route table dispatch (Exact -> Longest Prefix -> Wildcard).
+		let isGrpc = IsGrpcRequest(req)
 		let ruleOpt = self.routes.Match(req.path)
 		let resp = match ruleOpt {
 			.Some(rule) => {
@@ -150,7 +233,19 @@ def EdgeEngine {
 						rr.headers.Set("Location", loc)
 						rr
 					}
-					.Upstream(poolName) => self.ServeUpstreamCached(req, cfg, poolName, rule.cacheTtlSec)
+					.Upstream(poolName) => {
+						upstreamPoolName = poolName
+						let upRes = self.ServeUpstreamCachedTraced(
+							req,
+							cfg,
+							poolName,
+							rule.cacheTtlSec,
+							trace.outboundTraceparent,
+							forwardedProto,
+						)
+						upstreamRetries = upRes.1
+						upRes.0
+					}
 				}
 			}
 			.None => {
@@ -161,7 +256,18 @@ def EdgeEngine {
 				}
 			}
 		}
-		MaybeCompressResponse(resp, req.Header("accept-encoding"), cfg.compressMinBytes)
+		cacheStatus = resp.headers.GetOr("X-Cache", "NONE")
+		// Never HTTP-recompress gRPC frames (gRPC manages per-frame compression flags).
+		let finalResp = if isGrpc {
+			resp
+		} else {
+			MaybeCompressResponse(resp, req.Header("accept-encoding"), cfg.compressMinBytes)
+		}
+		if trace.outboundTraceparent.Len() > 0 {
+			finalResp.headers.Set("traceparent", trace.outboundTraceparent)
+		}
+		self.tracer.FinishRequestSpan(trace, finalResp.status, cacheStatus, upstreamPoolName, upstreamRetries)
+		finalResp
 	}
 
 	fun ServeStatic(self, req: EdgeRequest, cfg: EdgeConfig, cacheTtlSec: I64) -> EdgeResponse {
@@ -211,29 +317,57 @@ def EdgeEngine {
 		BuildCachedHttpResponse(entry, req, "MISS")
 	}
 
-	fun ServeUpstreamCached(
+	fun ServeUpstreamCachedTraced(
 		self,
 		req: EdgeRequest,
 		cfg: EdgeConfig,
 		poolName: String,
 		cacheTtlSec: I64,
-	) -> EdgeResponse {
+		traceparent: String,
+		forwardedProto: String,
+	) -> struct(EdgeResponse, I64) {
 		let pool = match self.pools.Get(poolName) {
 			.Some(p) => p
-			.None => return EdgeResponse.Text(502, "unknown upstream pool")
+			.None => return .(EdgeResponse.Text(502, "unknown upstream pool"), 0)
 		}
+		// gRPC requests take the dedicated 5-byte frame & trailer proxy path (never cached).
+		if IsGrpcRequest(req) {
+			let maxFrame = if cfg.maxGrpcFrameBytes > 0 {
+				cfg.maxGrpcFrameBytes
+			} else {
+				DEFAULT_MAX_GRPC_FRAME_BYTES
+			}
+			return match ForwardGrpcPlatform(pool, req, maxFrame, cfg.maxBodyBytes, traceparent, forwardedProto) {
+				.Ok(r) => {
+					let out = r
+					out.headers.Set("X-Cache", "BYPASS")
+					.(out, 0)
+				}
+				.Err(e) => {
+					let code = if e.kind == .BadRequest {
+						400
+					} else if e.kind == .PayloadTooLarge {
+						413
+					} else {
+						502
+					}
+					.(EdgeResponse.Text(code, e.message), 0)
+				}
+			}
+		}
+
 		let reqCc = req.Header("cache-control")
 		let canCache = (req.method == "GET" || req.method == "HEAD") && cacheTtlSec > 0 &&
 			ParseCacheControlTtl(reqCc, cacheTtlSec) >= 0
 
 		if !canCache {
-			return match ForwardRequestPlatform(pool, req, cfg.maxBodyBytes) {
-				.Ok(r) => {
-					let out = r
+			return match ForwardRequestPlatformTraced(pool, req, cfg.maxBodyBytes, traceparent, forwardedProto) {
+				.Ok(res) => {
+					let out = res.0
 					out.headers.Set("X-Cache", "BYPASS")
-					out
+					.(out, res.1)
 				}
-				.Err(_) => EdgeResponse.Text(502, "bad gateway")
+				.Err(_) => .(EdgeResponse.Text(502, "bad gateway"), 1)
 			}
 		}
 
@@ -241,27 +375,30 @@ def EdgeEngine {
 		let nowMs = NowMillis()
 		if let .Some(hit) = self.cache.Get(cacheKey, nowMs) {
 			self.metrics.cacheHitsTotal.Inc()
-			return BuildCachedHttpResponse(hit, req, "HIT")
+			return .(BuildCachedHttpResponse(hit, req, "HIT"), 0)
 		}
 		self.metrics.cacheMissesTotal.Inc()
 
 		// Prevent HEAD cache poisoning: HEAD may read from cache, but on miss must NEVER
 		// populate the shared GET cache entry with an empty body or join a GET singleflight.
 		if req.method != "GET" {
-			return match ForwardRequestPlatform(pool, req, cfg.maxBodyBytes) {
-				.Ok(r) => {
-					let out = r
+			return match ForwardRequestPlatformTraced(pool, req, cfg.maxBodyBytes, traceparent, forwardedProto) {
+				.Ok(res) => {
+					let out = res.0
 					out.headers.Set("X-Cache", "MISS")
-					out
+					.(out, res.1)
 				}
-				.Err(_) => EdgeResponse.Text(502, "bad gateway")
+				.Err(_) => .(EdgeResponse.Text(502, "bad gateway"), 1)
 			}
 		}
 
 		// Coalesce concurrent identical GET cache misses via SingleflightGroup!
+		let retriesBox = box 0
 		let originResp = self.singleflight.Do(cacheKey) { =>
-			match ForwardRequestPlatform(pool, req, cfg.maxBodyBytes) {
-				.Ok(r) => {
+			match ForwardRequestPlatformTraced(pool, req, cfg.maxBodyBytes, traceparent, forwardedProto) {
+				.Ok(res) => {
+					let r = res.0
+					*retriesBox = res.1
 					let respCc = r.headers.GetOr("Cache-Control", r.headers.GetOr("cache-control", ""))
 					let effTtl = ParseCacheControlTtl(respCc, cacheTtlSec)
 					if req.method == "GET" && r.status == 200 && effTtl > 0 {
@@ -275,10 +412,13 @@ def EdgeEngine {
 					out.headers.Set("X-Cache", "MISS")
 					out
 				}
-				.Err(_) => EdgeResponse.Text(502, "bad gateway")
+				.Err(_) => {
+					*retriesBox = 1
+					EdgeResponse.Text(502, "bad gateway")
+				}
 			}
 		}
-		originResp
+		.(originResp, *retriesBox)
 	}
 }
 
@@ -297,15 +437,59 @@ fun ReadStaticFile(path: String) -> List[U8] ! EdgeError {
 }
 
 @When(BuildTarget.HAS_NET)
-fun ForwardRequestPlatform(pool: UpstreamPool, req: EdgeRequest, maxBytes: I64) -> EdgeResponse ! EdgeError {
-	ForwardToUpstreamPool(pool, req, maxBytes)
+fun ForwardRequestPlatformTraced(
+	pool: UpstreamPool,
+	req: EdgeRequest,
+	maxBytes: I64,
+	traceparent: String,
+	forwardedProto: String,
+) -> struct(EdgeResponse, I64) ! EdgeError {
+	ForwardToUpstreamPoolTraced(pool, req, maxBytes, traceparent, forwardedProto)
 }
 
 @When(!BuildTarget.HAS_NET)
-fun ForwardRequestPlatform(pool: UpstreamPool, req: EdgeRequest, maxBytes: I64) -> EdgeResponse ! EdgeError {
+fun ForwardRequestPlatformTraced(
+	pool: UpstreamPool,
+	req: EdgeRequest,
+	maxBytes: I64,
+	traceparent: String,
+	forwardedProto: String,
+) -> struct(EdgeResponse, I64) ! EdgeError {
 	_ = pool
 	_ = req
 	_ = maxBytes
+	_ = traceparent
+	_ = forwardedProto
+	.Err(EdgeError.New(.UpstreamError, "network unavailable on target"))
+}
+
+@When(BuildTarget.HAS_NET)
+fun ForwardGrpcPlatform(
+	pool: UpstreamPool,
+	req: EdgeRequest,
+	maxFrameBytes: I64,
+	maxResponseBytes: I64,
+	traceparent: String,
+	forwardedProto: String,
+) -> EdgeResponse ! EdgeError {
+	ForwardGrpcToUpstreamPool(pool, req, maxFrameBytes, maxResponseBytes, traceparent, forwardedProto)
+}
+
+@When(!BuildTarget.HAS_NET)
+fun ForwardGrpcPlatform(
+	pool: UpstreamPool,
+	req: EdgeRequest,
+	maxFrameBytes: I64,
+	maxResponseBytes: I64,
+	traceparent: String,
+	forwardedProto: String,
+) -> EdgeResponse ! EdgeError {
+	_ = pool
+	_ = req
+	_ = maxFrameBytes
+	_ = maxResponseBytes
+	_ = traceparent
+	_ = forwardedProto
 	.Err(EdgeError.New(.UpstreamError, "network unavailable on target"))
 }
 
@@ -410,14 +594,108 @@ fun HandleTcpConnection(engine: EdgeEngine, stream0: net.TcpStream) {
 		.Ok(addr) => addr.ip.ToString()
 		.Err(_) => "unknown"
 	}
-	let maxBody = engine.configStore.Current().maxBodyBytes
+	let cfg = engine.configStore.Current()
+	let maxBody = cfg.maxBodyBytes
+	let streamThreshold = if cfg.streamThresholdBytes > 0 {
+		cfg.streamThresholdBytes
+	} else {
+		DEFAULT_STREAM_THRESHOLD_BYTES
+	}
 	let maxRxBytes = MAX_REQUEST_LINE_BYTES + MAX_HEADERS * 256 + maxBody * 2 + 8192
 	let rxBuf = List[U8].WithCapacity(4096)
 	let txBuf = List[U8].WithCapacity(4096)
 	var handled: I64 = 0
 
 	for handled < MAX_KEEPALIVE_REQUESTS {
-		// Try parsing buffered bytes first (pipelined/keep-alive requests).
+		// Inspect request head first so WebSocket upgrades and large-body streaming take
+		// their dedicated zero-buffer paths BEFORE buffering multi-MiB bodies into rxBuf.
+		let headOpt = match TryParseHttp1RequestHead(rxBuf.AsSlice(), maxBody, clientIp) {
+			.Ok(opt) => opt
+			.Err(e) => {
+				engine.metrics.blockedTotal.Inc()
+				let code = if e.kind == .PayloadTooLarge { 413 } else { 400 }
+				txBuf.Clear()
+				SerializeHttp1ResponseInto(txBuf, EdgeResponse.Text(code, e.message), false, false)
+				_ = WriteAllTcp(var stream, txBuf.AsSlice())
+				return
+			}
+		}
+		if let .Some(head) = headOpt {
+			// Never allow plaintext clients to spoof a verified mTLS client CN header.
+			_ = head.request.headers.Delete("x-tls-client-cn")
+			if IsWebSocketUpgradeRequest(head.request) {
+				if let .Some(upRoute) = engine.ResolveUpstreamRoute(head.request.path) {
+					let trace = engine.tracer.StartRequestSpan(head.request, upRoute.2, "websocket")
+					let initialWs = rxBuf.AsSlice()[head.headerEndBytes..rxBuf.Len()]
+					match ProxyWebSocketOverTcp(
+						var stream,
+						initialWs,
+						upRoute.1,
+						head.request,
+						engine.wsLimits,
+						trace.outboundTraceparent,
+					) {
+						.Ok(wsStatus) => {
+							engine.tracer.FinishRequestSpan(trace, wsStatus, "BYPASS", upRoute.0, 0)
+						}
+						.Err(e) => {
+							engine.metrics.blockedTotal.Inc()
+							let code = if e.kind == .BadRequest {
+								400
+							} else if e.kind == .SsrfBlocked {
+								403
+							} else {
+								502
+							}
+							txBuf.Clear()
+							SerializeHttp1ResponseInto(txBuf, EdgeResponse.Text(code, e.message), false, false)
+							_ = WriteAllTcp(var stream, txBuf.AsSlice())
+							engine.tracer.FinishRequestSpan(trace, code, "BYPASS", upRoute.0, 0)
+						}
+					}
+					return
+				}
+			}
+
+			// Large-body streaming pass-through (only for non-chunked requests so chunked decoding is never bypassed).
+			let wantsStream = head.hasContentLength && head.contentLength >= streamThreshold &&
+				!IsGrpcRequest(head.request)
+			let explicitStream = !head.isChunked && head.request.Header("x-edge-stream") == "1"
+			if wantsStream || explicitStream {
+				if let .Some(upRoute) = engine.ResolveUpstreamRoute(head.request.path) {
+					let trace = engine.tracer.StartRequestSpan(head.request, upRoute.2, "http/1.1")
+					let initialBody = rxBuf.AsSlice()[head.headerEndBytes..rxBuf.Len()]
+					match StreamForwardTcpToUpstream(
+						var stream,
+						initialBody,
+						upRoute.1,
+						head,
+						maxBody,
+						trace.outboundTraceparent,
+					) {
+						.Ok(stCode) => {
+							engine.tracer.FinishRequestSpan(trace, stCode, "BYPASS", upRoute.0, 0)
+						}
+						.Err(e) => {
+							let code = if e.kind == .PayloadTooLarge {
+								413
+							} else if e.kind == .BadRequest {
+								400
+							} else {
+								502
+							}
+							txBuf.Clear()
+							SerializeHttp1ResponseInto(txBuf, EdgeResponse.Text(code, e.message), false, false)
+							_ = WriteAllTcp(var stream, txBuf.AsSlice())
+							engine.tracer.FinishRequestSpan(trace, code, "BYPASS", upRoute.0, 0)
+						}
+					}
+					return
+				}
+			}
+		}
+
+		// Standard buffered Keep-Alive path (CDN cache, Singleflight, static, lin-fn, gRPC, small proxy).
 		let parsedOpt = match ParseHttp1Request(rxBuf.AsSlice(), maxBody, clientIp) {
 			.Ok(opt) => opt
 			.Err(e) => {
@@ -441,6 +719,7 @@ fun HandleTcpConnection(engine: EdgeEngine, stream0: net.TcpStream) {
 					rxBuf.Clear()
 					rxBuf.AppendSlice(next.AsSlice())
 				}
+				_ = parsed.request.headers.Delete("x-tls-client-cn")
 				let resp = engine.HandleRequest(parsed.request)
 				let keepAlive = parsed.request.keepAlive && handled + 1 < MAX_KEEPALIVE_REQUESTS
 				txBuf.Clear()

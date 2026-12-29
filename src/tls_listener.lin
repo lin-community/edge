@@ -1,0 +1,429 @@
+//! Real native TLS 1.3 (+ optional mTLS) and GM/T 0024-2014 dual-certificate TLCP 1.1
+//! socket listeners with zero-downtime certificate hot-swap from `EdgeEngine.certs`.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import core.atomic
+import std.net
+import std.time
+import tlcp
+import tls
+
+/// Production TLS 1.3 (+ optional mTLS) listener backed by pure-Lin `lin-community/tls`.
+/// Each accepted connection loads the latest `engine.certs.ActiveTls13Config()` snapshot
+/// for zero-downtime certificate hot-swap.
+pub struct EdgeTlsServer {
+	engine: EdgeEngine
+	listener: net.TcpListener
+	boundPort: U16
+	stopped: ^atomic.Bool
+}
+
+def EdgeTlsServer {
+	/// Binds `listenAddr` for HTTPS (TLS 1.3 + optional mTLS). Fails closed if `engine.certs`
+	/// does not yet have an active validated `TlsServerConfig` installed.
+	pub fun Bind(engine: EdgeEngine, listenAddr: String) -> EdgeTlsServer ! EdgeError {
+		if engine.certs.ActiveTls13Config().IsNone() {
+			return .Err(EdgeError.New(.ConfigError, "cannot bind EdgeTlsServer without an active TLS 1.3 certificate"))
+		}
+		let addr = match net.SocketAddr.Parse(listenAddr) {
+			.Some(a) => a
+			.None => return .Err(EdgeError.New(.ConfigError, "invalid TLS listenAddr: " + listenAddr))
+		}
+		let ln = match net.TcpListener.Listen(addr) {
+			.Ok(l) => l
+			.Err(e) => return .Err(EdgeError.New(.Io, "TLS listen failed: " + e.ToString()))
+		}
+		let port = ln.Port()
+		.Ok(EdgeTlsServer{
+			engine: engine
+			listener: ln
+			boundPort: port
+			stopped: box atomic.Bool.New(false)
+		})
+	}
+
+	pub fun Port(self) -> U16 {
+		self.boundPort
+	}
+
+	pub fun StartBackground(self) {
+		let srv = self
+		_ = spawn { srv.ServeLoop() }
+	}
+
+	pub fun ServeLoop(self) {
+		let ln = self.listener
+		for !(*self.stopped).Load() {
+			match ln.Accept() {
+				.Ok(tcp) => {
+					if (*self.stopped).Load() {
+						var c = tcp
+						c.Close()
+						break
+					}
+					let eng = self.engine
+					_ = spawn { HandleTls13Connection(eng, tcp) }
+				}
+				.Err(_) => {
+					if (*self.stopped).Load() {
+						break
+					}
+					time.SleepMillis(2)
+				}
+			}
+		}
+	}
+
+	pub fun Shutdown(self) {
+		(*self.stopped).Store(true)
+		var ln = self.listener
+		ln.Close()
+	}
+}
+
+fun HandleTls13Connection(engine: EdgeEngine, tcp0: net.TcpStream) {
+	let srvCfg = match engine.certs.ActiveTls13Config() {
+		.Some(c) => c
+		.None => {
+			var t = tcp0
+			t.Close()
+			return
+		}
+	}
+	let clientIp = match tcp0.PeerAddr() {
+		.Ok(addr) => addr.ip.ToString()
+		.Err(_) => "unknown"
+	}
+	var tlsStream = match tls.TlsServer.Accept(tcp0, srvCfg) {
+		.Ok(s) => s
+		.Err(_) => {
+			engine.metrics.blockedTotal.Inc()
+			var t = tcp0
+			t.Close()
+			return
+		}
+	}
+	defer tlsStream.Close()
+	tlsStream.SetReadTimeout(time.Duration.FromMillis(10000))
+	tlsStream.SetWriteTimeout(time.Duration.FromMillis(10000))
+
+	let peerClientCn = match tlsStream.PeerCert() {
+		.Some(c) => c.subjectCn
+		.None => ""
+	}
+	let cfg = engine.configStore.Current()
+	let maxBody = cfg.maxBodyBytes
+	let streamThreshold = if cfg.streamThresholdBytes > 0 {
+		cfg.streamThresholdBytes
+	} else {
+		DEFAULT_STREAM_THRESHOLD_BYTES
+	}
+	let maxRxBytes = MAX_REQUEST_LINE_BYTES + MAX_HEADERS * 256 + maxBody * 2 + 8192
+	let rxBuf = List[U8].WithCapacity(4096)
+	let txBuf = List[U8].WithCapacity(4096)
+	var handled: I64 = 0
+
+	for handled < MAX_KEEPALIVE_REQUESTS {
+		let headOpt = match TryParseHttp1RequestHead(rxBuf.AsSlice(), maxBody, clientIp) {
+			.Ok(opt) => opt
+			.Err(e) => {
+				engine.metrics.blockedTotal.Inc()
+				let code = if e.kind == .PayloadTooLarge { 413 } else { 400 }
+				txBuf.Clear()
+				SerializeHttp1ResponseInto(txBuf, EdgeResponse.Text(code, e.message), false, false)
+				_ = tlsStream.WriteAll(txBuf)
+				return
+			}
+		}
+		if let .Some(head) = headOpt {
+			_ = head.request.headers.Delete("x-tls-client-cn")
+			if peerClientCn.Len() > 0 && !ContainsCtlOrCrLf(peerClientCn.Bytes()) {
+				head.request.headers.Set("x-tls-client-cn", peerClientCn)
+			}
+			if IsWebSocketUpgradeRequest(head.request) {
+				if let .Some(upRoute) = engine.ResolveUpstreamRoute(head.request.path) {
+					let trace = engine.tracer.StartRequestSpan(head.request, upRoute.2, "websocket")
+					let initialWs = rxBuf.AsSlice()[head.headerEndBytes..rxBuf.Len()]
+					match ProxyWebSocketOverTls(
+						var tlsStream,
+						initialWs,
+						upRoute.1,
+						head.request,
+						engine.wsLimits,
+						trace.outboundTraceparent,
+					) {
+						.Ok(wsStatus) => engine.tracer.FinishRequestSpan(trace, wsStatus, "BYPASS", upRoute.0, 0)
+						.Err(e) => {
+							engine.metrics.blockedTotal.Inc()
+							let code = if e.kind == .BadRequest { 400 } else { 502 }
+							txBuf.Clear()
+							SerializeHttp1ResponseInto(txBuf, EdgeResponse.Text(code, e.message), false, false)
+							_ = tlsStream.WriteAll(txBuf)
+							engine.tracer.FinishRequestSpan(trace, code, "BYPASS", upRoute.0, 0)
+						}
+					}
+					return
+				}
+			}
+			let wantsStream = head.hasContentLength && head.contentLength >= streamThreshold &&
+				!IsGrpcRequest(head.request)
+			if wantsStream || (!head.isChunked && head.request.Header("x-edge-stream") == "1") {
+				if let .Some(upRoute) = engine.ResolveUpstreamRoute(head.request.path) {
+					let trace = engine.tracer.StartRequestSpan(head.request, upRoute.2, "https")
+					let initialBody = rxBuf.AsSlice()[head.headerEndBytes..rxBuf.Len()]
+					match StreamForwardTlsToUpstream(
+						var tlsStream,
+						initialBody,
+						upRoute.1,
+						head,
+						maxBody,
+						trace.outboundTraceparent,
+					) {
+						.Ok(stCode) => engine.tracer.FinishRequestSpan(trace, stCode, "BYPASS", upRoute.0, 0)
+						.Err(e) => {
+							let code = if e.kind == .PayloadTooLarge { 413 } else { 502 }
+							txBuf.Clear()
+							SerializeHttp1ResponseInto(txBuf, EdgeResponse.Text(code, e.message), false, false)
+							_ = tlsStream.WriteAll(txBuf)
+							engine.tracer.FinishRequestSpan(trace, code, "BYPASS", upRoute.0, 0)
+						}
+					}
+					return
+				}
+			}
+		}
+
+		let parsedOpt = match ParseHttp1Request(rxBuf.AsSlice(), maxBody, clientIp) {
+			.Ok(opt) => opt
+			.Err(e) => {
+				engine.metrics.blockedTotal.Inc()
+				let code = if e.kind == .PayloadTooLarge { 413 } else { 400 }
+				txBuf.Clear()
+				SerializeHttp1ResponseInto(txBuf, EdgeResponse.Text(code, e.message), false, false)
+				_ = tlsStream.WriteAll(txBuf)
+				return
+			}
+		}
+		match parsedOpt {
+			.Some(parsed) => {
+				let rem = rxBuf.Len() - parsed.consumedBytes
+				if rem <= 0 {
+					rxBuf.Clear()
+				} else {
+					let next = List[U8].WithCapacity(rem)
+					next.AppendSlice(rxBuf.AsSlice()[parsed.consumedBytes..rxBuf.Len()])
+					rxBuf.Clear()
+					rxBuf.AppendSlice(next.AsSlice())
+				}
+				let req = parsed.request
+				// Strip any untrusted client-spoofed TLS identity header before stamping verified mTLS CN.
+				_ = req.headers.Delete("x-tls-client-cn")
+				if peerClientCn.Len() > 0 && !ContainsCtlOrCrLf(peerClientCn.Bytes()) {
+					req.headers.Set("x-tls-client-cn", peerClientCn)
+				}
+				let resp = engine.HandleRequestWithProto(req, "https")
+				let keepAlive = req.keepAlive && handled + 1 < MAX_KEEPALIVE_REQUESTS
+				txBuf.Clear()
+				SerializeHttp1ResponseInto(txBuf, resp, keepAlive, req.method == "HEAD")
+				match tlsStream.WriteAll(txBuf) {
+					.Ok(_) => {}
+					.Err(_) => return
+				}
+				handled += 1
+				if !keepAlive {
+					return
+				}
+			}
+			.None => {
+				if rxBuf.Len() >= maxRxBytes {
+					engine.metrics.blockedTotal.Inc()
+					txBuf.Clear()
+					SerializeHttp1ResponseInto(
+						txBuf,
+						EdgeResponse.Text(413, "request exceeds framing buffer limit"),
+						false,
+						false,
+					)
+					_ = tlsStream.WriteAll(txBuf)
+					return
+				}
+				match tlsStream.Read(16384) {
+					.Ok(chunk) => {
+						if chunk.Len() == 0 {
+							return
+						}
+						rxBuf.AppendSlice(chunk.AsSlice())
+					}
+					.Err(_) => return
+				}
+			}
+		}
+	}
+}
+
+/// Production GM/T 0024-2014 dual-certificate TLCP 1.1 listener backed by pure-Lin `lin-community/tlcp`.
+pub struct EdgeTlcpServer {
+	engine: EdgeEngine
+	listener: net.TcpListener
+	boundPort: U16
+	stopped: ^atomic.Bool
+}
+
+def EdgeTlcpServer {
+	/// Binds `listenAddr` for GM/T 0024 TLCP 1.1 termination. Fails closed if `engine.certs`
+	/// has no active validated dual-certificate `TlcpServerConfig`.
+	pub fun Bind(engine: EdgeEngine, listenAddr: String) -> EdgeTlcpServer ! EdgeError {
+		if engine.certs.ActiveTlcpConfig().IsNone() {
+			return .Err(EdgeError.New(.ConfigError, "cannot bind EdgeTlcpServer without an active TLCP dual-cert config"))
+		}
+		let addr = match net.SocketAddr.Parse(listenAddr) {
+			.Some(a) => a
+			.None => return .Err(EdgeError.New(.ConfigError, "invalid TLCP listenAddr: " + listenAddr))
+		}
+		let ln = match net.TcpListener.Listen(addr) {
+			.Ok(l) => l
+			.Err(e) => return .Err(EdgeError.New(.Io, "TLCP listen failed: " + e.ToString()))
+		}
+		let port = ln.Port()
+		.Ok(EdgeTlcpServer{
+			engine: engine
+			listener: ln
+			boundPort: port
+			stopped: box atomic.Bool.New(false)
+		})
+	}
+
+	pub fun Port(self) -> U16 {
+		self.boundPort
+	}
+
+	pub fun StartBackground(self) {
+		let srv = self
+		_ = spawn { srv.ServeLoop() }
+	}
+
+	pub fun ServeLoop(self) {
+		let ln = self.listener
+		for !(*self.stopped).Load() {
+			match ln.Accept() {
+				.Ok(tcp) => {
+					if (*self.stopped).Load() {
+						var c = tcp
+						c.Close()
+						break
+					}
+					let eng = self.engine
+					_ = spawn { HandleTlcpConnection(eng, tcp) }
+				}
+				.Err(_) => {
+					if (*self.stopped).Load() {
+						break
+					}
+					time.SleepMillis(2)
+				}
+			}
+		}
+	}
+
+	pub fun Shutdown(self) {
+		(*self.stopped).Store(true)
+		var ln = self.listener
+		ln.Close()
+	}
+}
+
+fun HandleTlcpConnection(engine: EdgeEngine, tcp0: net.TcpStream) {
+	let srvCfg = match engine.certs.ActiveTlcpConfig() {
+		.Some(c) => c
+		.None => {
+			var t = tcp0
+			t.Close()
+			return
+		}
+	}
+	let clientIp = match tcp0.PeerAddr() {
+		.Ok(addr) => addr.ip.ToString()
+		.Err(_) => "unknown"
+	}
+	var tlcpStream = match tlcp.TlcpServer.Accept(tcp0, srvCfg) {
+		.Ok(s) => s
+		.Err(_) => {
+			engine.metrics.blockedTotal.Inc()
+			var t = tcp0
+			t.Close()
+			return
+		}
+	}
+	defer tlcpStream.Close()
+	tlcpStream.SetReadTimeout(time.Duration.FromMillis(10000))
+	tlcpStream.SetWriteTimeout(time.Duration.FromMillis(10000))
+
+	let maxBody = engine.configStore.Current().maxBodyBytes
+	let maxRxBytes = MAX_REQUEST_LINE_BYTES + MAX_HEADERS * 256 + maxBody * 2 + 8192
+	let rxBuf = List[U8].WithCapacity(4096)
+	let txBuf = List[U8].WithCapacity(4096)
+	var handled: I64 = 0
+
+	for handled < MAX_KEEPALIVE_REQUESTS {
+		let parsedOpt = match ParseHttp1Request(rxBuf.AsSlice(), maxBody, clientIp) {
+			.Ok(opt) => opt
+			.Err(e) => {
+				engine.metrics.blockedTotal.Inc()
+				let code = if e.kind == .PayloadTooLarge { 413 } else { 400 }
+				txBuf.Clear()
+				SerializeHttp1ResponseInto(txBuf, EdgeResponse.Text(code, e.message), false, false)
+				_ = tlcpStream.WriteAll(txBuf.AsSlice())
+				return
+			}
+		}
+		match parsedOpt {
+			.Some(parsed) => {
+				let rem = rxBuf.Len() - parsed.consumedBytes
+				if rem <= 0 {
+					rxBuf.Clear()
+				} else {
+					let next = List[U8].WithCapacity(rem)
+					next.AppendSlice(rxBuf.AsSlice()[parsed.consumedBytes..rxBuf.Len()])
+					rxBuf.Clear()
+					rxBuf.AppendSlice(next.AsSlice())
+				}
+				let resp = engine.HandleRequestWithProto(parsed.request, "tlcp")
+				let keepAlive = parsed.request.keepAlive && handled + 1 < MAX_KEEPALIVE_REQUESTS
+				txBuf.Clear()
+				SerializeHttp1ResponseInto(txBuf, resp, keepAlive, parsed.request.method == "HEAD")
+				match tlcpStream.WriteAll(txBuf.AsSlice()) {
+					.Ok(_) => {}
+					.Err(_) => return
+				}
+				handled += 1
+				if !keepAlive {
+					return
+				}
+			}
+			.None => {
+				if rxBuf.Len() >= maxRxBytes {
+					engine.metrics.blockedTotal.Inc()
+					txBuf.Clear()
+					SerializeHttp1ResponseInto(
+						txBuf,
+						EdgeResponse.Text(413, "request exceeds framing buffer limit"),
+						false,
+						false,
+					)
+					_ = tlcpStream.WriteAll(txBuf.AsSlice())
+					return
+				}
+				match tlcpStream.Read(16384) {
+					.Ok(chunk) => {
+						if chunk.Len() == 0 {
+							return
+						}
+						rxBuf.AppendSlice(chunk.AsSlice())
+					}
+					.Err(_) => return
+				}
+			}
+		}
+	}
+}

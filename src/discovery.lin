@@ -1,0 +1,264 @@
+//! Dynamic upstream service discovery DIP trait (`UpstreamWatcher`), real `nacos` & `etcd`
+//! adapters, deterministic `StaticSnapshotWatcher`, and atomic pool syncer (`DynamicUpstreamSyncer`).
+
+import core.atomic
+import etcd
+import nacos
+import std.strings
+import std.time
+
+/// Dependency-inversion contract for pluggable dynamic upstream service discovery backends.
+pub trait UpstreamWatcher {
+	/// Human-readable backend source label (e.g. `"nacos"`, `"etcd"`, `"static-snapshot"`).
+	fun SourceName(self) -> String
+
+	/// Fetches the latest authoritative snapshot of upstream targets for a pool.
+	fun FetchTargets(self) -> List[UpstreamTarget] ! EdgeError
+}
+
+/// Maps `nacos.ServiceInstance` records into `lin-edge` `UpstreamTarget`s, filtering out
+/// unhealthy or zero-weight instances and clamping weight to `1..1000`.
+pub fun MapNacosInstancesToTargets(instances: List[nacos.ServiceInstance]) -> List[UpstreamTarget] ! EdgeError {
+	let out: List[UpstreamTarget] = []
+	var i: I64 = 0
+	for i < instances.Len() {
+		let inst = instances[i]
+		if !inst.healthy {
+			i += 1
+			continue
+		}
+		if inst.port < 1 || inst.port > 65535 {
+			return .Err(EdgeError.New(.ConfigError, "nacos instance port out of range"))
+		}
+		var w = inst.weight as I64
+		if w < 1 {
+			w = 1
+		}
+		if w > 1000 {
+			w = 1000
+		}
+		out.Push(UpstreamTarget{ host: inst.ip.Trim(); port: inst.port; weight: w })
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Parses an etcd KV endpoint value in `"host:port"` or `"host:port:weight"` format
+/// (supports bracketed IPv6 `"[::1]:8080"` or `"[::1]:8080:5"`).
+pub fun ParseEtcdEndpointValue(rawVal: String) -> UpstreamTarget ! EdgeError {
+	let s = rawVal.Trim()
+	if s.Len() == 0 || s.Len() > 256 || ContainsCtlOrCrLf(s.Bytes()) {
+		return .Err(EdgeError.New(.ConfigError, "invalid etcd upstream endpoint value"))
+	}
+	var host = ""
+	var rest = ""
+	if s.StartsWith("[") {
+		let closeIdx = match s.IndexOf("]") {
+			.Some(i) => i
+			.None => return .Err(EdgeError.New(.ConfigError, "malformed IPv6 bracket in etcd endpoint"))
+		}
+		host = s.Slice(1, closeIdx)
+		if closeIdx + 2 > s.Len() || s.ByteAt(closeIdx + 1) != b':' {
+			return .Err(EdgeError.New(.ConfigError, "missing :port after IPv6 host in etcd endpoint"))
+		}
+		rest = s.Slice(closeIdx + 2, s.Len())
+	} else {
+		let firstCol = match s.IndexOf(":") {
+			.Some(i) => i
+			.None => return .Err(EdgeError.New(.ConfigError, "etcd endpoint missing :port"))
+		}
+		host = s.Slice(0, firstCol)
+		rest = s.Slice(firstCol + 1, s.Len())
+	}
+	if host.Len() == 0 {
+		return .Err(EdgeError.New(.ConfigError, "empty host in etcd endpoint"))
+	}
+	var portStr = rest
+	var weight: I64 = 1
+	if let .Some(wCol) = rest.IndexOf(":") {
+		portStr = rest.Slice(0, wCol)
+		let wStr = rest.Slice(wCol + 1, rest.Len())
+		weight = match ParseStrictDecimalI64(wStr) {
+			.Some(w) => w
+			.None => return .Err(EdgeError.New(.ConfigError, "invalid weight in etcd endpoint"))
+		}
+	}
+	let port = match ParseStrictDecimalI64(portStr) {
+		.Some(p) => p
+		.None => return .Err(EdgeError.New(.ConfigError, "invalid port in etcd endpoint"))
+	}
+	if port < 1 || port > 65535 {
+		return .Err(EdgeError.New(.ConfigError, "etcd endpoint port out of range"))
+	}
+	if weight < 1 || weight > 1000 {
+		return .Err(EdgeError.New(.ConfigError, "etcd endpoint weight out of range"))
+	}
+	.Ok(UpstreamTarget{ host: host; port: port; weight: weight })
+}
+
+/// Maps etcd KV pairs (`key -> "host:port[:weight]"`) into `UpstreamTarget`s.
+pub fun MapEtcdPairsToTargets(pairs: List[etcd.KvPair]) -> List[UpstreamTarget] ! EdgeError {
+	let out: List[UpstreamTarget] = []
+	var i: I64 = 0
+	for i < pairs.Len() {
+		let t = try ParseEtcdEndpointValue(pairs[i].ValueString())
+		out.Push(t)
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Real Nacos v2 service discovery adapter backed by `lin-community/nacos`.
+@When(BuildTarget.HAS_NET)
+pub struct NacosUpstreamWatcher {
+	client: nacos.NacosClient
+	serviceName: String
+}
+
+@When(BuildTarget.HAS_NET)
+def NacosUpstreamWatcher {
+	pub fun New(client: nacos.NacosClient, serviceName: String) -> NacosUpstreamWatcher ! EdgeError {
+		if serviceName.Trim().Len() == 0 {
+			return .Err(EdgeError.New(.ConfigError, "nacos serviceName must not be empty"))
+		}
+		.Ok(NacosUpstreamWatcher{ client: client; serviceName: serviceName.Trim() })
+	}
+}
+
+@When(BuildTarget.HAS_NET)
+def NacosUpstreamWatcher: UpstreamWatcher {
+	pub fun SourceName(self) -> String {
+		"nacos:" + self.serviceName
+	}
+
+	pub fun FetchTargets(self) -> List[UpstreamTarget] ! EdgeError {
+		let insts = match self.client.ListHealthyInstances(self.serviceName) {
+			.Ok(xs) => xs
+			.Err(e) => return .Err(EdgeError.New(.UpstreamError, "nacos discovery failed: " + e.ToString()))
+		}
+		MapNacosInstancesToTargets(insts)
+	}
+}
+
+/// Real etcd v3 prefix discovery adapter backed by `lin-community/etcd`.
+@When(BuildTarget.HAS_NET)
+pub struct EtcdUpstreamWatcher {
+	client: etcd.EtcdClient
+	keyPrefix: String
+}
+
+@When(BuildTarget.HAS_NET)
+def EtcdUpstreamWatcher {
+	pub fun New(client: etcd.EtcdClient, keyPrefix: String) -> EtcdUpstreamWatcher ! EdgeError {
+		if keyPrefix.Trim().Len() == 0 {
+			return .Err(EdgeError.New(.ConfigError, "etcd keyPrefix must not be empty"))
+		}
+		.Ok(EtcdUpstreamWatcher{ client: client; keyPrefix: keyPrefix.Trim() })
+	}
+}
+
+@When(BuildTarget.HAS_NET)
+def EtcdUpstreamWatcher: UpstreamWatcher {
+	pub fun SourceName(self) -> String {
+		"etcd:" + self.keyPrefix
+	}
+
+	pub fun FetchTargets(self) -> List[UpstreamTarget] ! EdgeError {
+		let pairs = match self.client.PrefixRange(self.keyPrefix) {
+			.Ok(xs) => xs
+			.Err(e) => return .Err(EdgeError.New(.UpstreamError, "etcd discovery failed: " + e.ToString()))
+		}
+		MapEtcdPairsToTargets(pairs)
+	}
+}
+
+struct SnapshotWatcherState {
+	targets: List[UpstreamTarget]
+}
+
+/// Thread-safe in-memory swappable `UpstreamWatcher` for embedded control planes and E2E tests.
+pub struct StaticSnapshotWatcher {
+	name: String
+	state: ^SnapshotWatcherState
+	lock: EdgeLock
+}
+
+def StaticSnapshotWatcher {
+	pub fun New(name: String, initial: List[UpstreamTarget]) -> StaticSnapshotWatcher {
+		let copy = List[UpstreamTarget].WithCapacity(initial.Len())
+		copy.AppendAll(initial)
+		StaticSnapshotWatcher{
+			name: name
+			state: box SnapshotWatcherState{ targets: copy }
+			lock: EdgeLock.New()
+		}
+	}
+
+	/// Atomically publishes a new target snapshot to be picked up on the next sync.
+	pub fun SetTargets(self, next: List[UpstreamTarget]) {
+		let copy = List[UpstreamTarget].WithCapacity(next.Len())
+		copy.AppendAll(next)
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).targets = copy
+	}
+}
+
+def StaticSnapshotWatcher: UpstreamWatcher {
+	pub fun SourceName(self) -> String {
+		self.name
+	}
+
+	pub fun FetchTargets(self) -> List[UpstreamTarget] ! EdgeError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let src = (*self.state).targets
+		let copy = List[UpstreamTarget].WithCapacity(src.Len())
+		copy.AppendAll(src)
+		.Ok(copy)
+	}
+}
+
+/// Synchronizes an `UpstreamPool` with a pluggable `UpstreamWatcher` using atomic hot-swap
+/// and graceful drain of removed targets.
+pub struct DynamicUpstreamSyncer {
+	pool: UpstreamPool
+	watcher: dyn UpstreamWatcher
+	stopped: ^atomic.Bool
+}
+
+def DynamicUpstreamSyncer {
+	pub fun New(pool: UpstreamPool, watcher: dyn UpstreamWatcher) -> DynamicUpstreamSyncer {
+		DynamicUpstreamSyncer{ pool: pool; watcher: watcher; stopped: box atomic.Bool.New(false) }
+	}
+
+	/// Executes one discovery fetch and atomically hot-swaps the upstream pool snapshot.
+	/// On fetch or validation error (including SSRF violations), the existing pool is untouched.
+	pub fun SyncOnce(self) -> I64 ! EdgeError {
+		let nextTargets = try self.watcher.FetchTargets()
+		self.pool.ReplaceTargets(nextTargets)
+	}
+
+	/// Stops any background polling loop (idempotent).
+	pub fun Stop(self) {
+		(*self.stopped).Store(true)
+	}
+
+	/// Starts a background polling coroutine syncing every `intervalMs` (clamped `>= 25ms`).
+	@When(BuildTarget.HAS_THREADS)
+	pub fun StartPolling(self, intervalMs: I64) {
+		let step = if intervalMs < 25 { 25 } else { intervalMs }
+		let syncer = self
+		_ = spawn {
+			for !(*syncer.stopped).Load() {
+				_ = syncer.SyncOnce()
+				var slept: I64 = 0
+				for slept < step && !(*syncer.stopped).Load() {
+					let slice = if step - slept > 25 { 25 } else { step - slept }
+					time.SleepMillis(slice)
+					slept += slice
+				}
+			}
+		}
+	}
+}

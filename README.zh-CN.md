@@ -2,10 +2,10 @@
 
 [English](README.md)
 
-**纯 Lin 一体化边缘代理、静态文件服务、二级 CDN 与并发 Singleflight 回源合并、自动 ACME HTTP-01 / TLS 1.3 与国密 GM/T 0024 TLCP 证书热切、`gzip` / `brotli` / `zstd` 内容协商、内置 `lin-fn` 边缘函数运行时、`loom-ui` 运维大盘与 Prometheus 指标。**
+**纯 Lin 一体化边缘代理，支持原生 TLS 1.3（含双向 mTLS）与国密 GM/T 0024 TLCP 套接字终结与热切、WebSocket 反向代理、HTTP/2 & gRPC 代理、大包体流式直通转发、Nacos / etcd 动态上游发现、OpenTelemetry W3C 链路追踪、二级 CDN 与并发 Singleflight、`gzip` / `brotli` / `zstd` 内容协商、`lin-fn` 边缘函数、`loom-ui` 运维大盘与 Prometheus 指标。**
 
 - **100% 纯 Lin**：零 `unsafe`、零 FFI（`std.ffi` / `@Extern` / `@Link`）、零 JVM / Node / CGO 运行时依赖。
-- **可内嵌库 + 独立单二进制**：既可作为 `lin_edge` 库嵌入任意 Lin 服务端，也可直接编译为独立单二进制 CLI（`--strip` 后 `2.3 MB`，空载 RSS 约 `4.4 MiB`）。
+- **可内嵌库 + 独立单二进制**：既可嵌入 `EdgeEngine` / `EdgeServer` / `EdgeTlsServer` / `EdgeTlcpServer`，也可直接编译为独立单二进制 CLI（`--strip` 后 `2.7 MiB`，空载 RSS 约 `3.3 MiB`）。
 
 ## 架构与核心模块
 
@@ -16,9 +16,13 @@
 | L7 路由表 | `src/router.lin` | 零分配精确 / 最长前缀 / 通配符 `*` 路由分发至静态目录、上游集群或 `lin-fn` 函数 |
 | 二级 CDN 与 Singleflight | `src/cdn_cache.lin` | 有界 L1 LRU（支持 `ETag`/`304`、`Range` `206`/`416`、`Cache-Control`）、基于 `storage-kit` 4KB `PageCache` 与 CRC32C 1B 篡改检测的 L2 缓存、并发 `SingleflightGroup` 回源合并 |
 | 内容压缩协商 | `src/compress.lin` | 遵循 `Accept-Encoding` q 权重的 `zstd`（`zstd-pure`）/ `br`（`brotli`）/ `gzip` 真实编解码与 `Vary: Accept-Encoding` |
-| ACME 与 TLS / TLCP | `src/acme_tls.lin` | 严格校验 `[A-Za-z0-9_-]` 的 HTTP-01 挑战存储 + 支持精确/通配 SNI 与 TLS 1.3 / 国密 GM/T 0024 双证书 TLCP 原子热切（单调 `epoch`）的 `CertManager` |
+| ACME 与 TLS / TLCP 终结 | `src/acme_tls.lin`, `src/tls_listener.lin` | HTTP-01 挑战存储 + 原生 `EdgeTlsServer`（TLS 1.3 + 可选 mTLS）与 `EdgeTlcpServer`（国密 GM/T 0024 双证书 TLCP 1.1），支持证书零停机原子热切 |
+| WebSocket 反向代理 | `src/ws_proxy.lin` | RFC 6455 `Upgrade: websocket` / `Sec-WebSocket-Key` / SSRF 校验、hop-by-hop 剥离、有界双向字节转发隧道、空闲超时与帧/总字节上限 |
+| HTTP/2 & gRPC 代理 | `src/grpc_proxy.lin` | `application/grpc` 与 `h2c`/ALPN `h2` 路由、5 字节长度前缀帧严格校验、RFC 9112 分块 `grpc-status`/`grpc-message` trailer 透传 |
+| 大包体流式转发 | `src/stream_proxy.lin` | 16 KiB 有界分块直通转发多 MiB 请求/响应体，避免全量堆缓冲并严格执行 `maxBodyBytes` 与防走私校验 |
+| 动态上游服务发现 | `src/upstream.lin`, `src/discovery.lin` | `UpstreamWatcher` DIP 契约、原生 `NacosUpstreamWatcher`（`nacos`）与 `EtcdUpstreamWatcher`（`etcd`）、原子快照热替换与优雅摘流 |
+| OpenTelemetry 链路追踪 | `src/tracing.lin` | 基于 `otel` 的 W3C `traceparent`/`tracestate` 透传、低基数 Span 属性（路由/缓存命中/上游重试）、有界内存留存、零敏感头泄露 |
 | 边缘函数 (`lin-fn`) | `src/lin_fn.lin` | 带 `WasmSandboxBudget` 硬配额（fuel 步数、输入/输出体积、超时）的 `FnRuntime`，支持版本化 `Deploy` 与原子 `Rollback`、冷/热启动计数 |
-| 上游反代与负载均衡 | `src/upstream.lin` | `WeightedRoundRobin` / `LeastConn` 节点池、`resilience.CircuitBreaker` 熔断、幂等重试、真实 TCP HTTP/1.1 转发（剥离 hop-by-hop 头并注入 `X-Forwarded-*` / `Via`） |
 | 可观测与运维大盘 | `src/dashboard.lin` | 基于 `loom-ui` 渲染的 `/_edge/dashboard`（Lin Cyan 明/暗双主题）与 `prometheus` 标准 `/metrics` |
 | HTTP/1.1 并发服务 | `src/server.lin` | 基于 `std.net.TcpListener` + `spawn` 的多协程 Keep-Alive `EdgeServer` |
 | 独立单二进制 CLI | `cmd/lin-edge/main.lin` | 零依赖命令行启动入口（`[[bin]] name = "lin-edge"`） |

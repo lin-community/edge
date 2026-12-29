@@ -2,10 +2,10 @@
 
 [中文文档](README.zh-CN.md)
 
-**Pure-Lin all-in-one edge proxy, static file server, 2-tier CDN with concurrent Singleflight, automatic ACME HTTP-01 / TLS 1.3 & GM/T 0024 TLCP certificate hot-swap, `gzip` / `brotli` / `zstd` negotiation, built-in `lin-fn` serverless runtime, `loom-ui` ops dashboard, and Prometheus metrics.**
+**Pure-Lin all-in-one edge proxy with real TLS 1.3 (+ optional mTLS) & GM/T 0024 TLCP socket termination, WebSocket/gRPC/streaming large-body proxy, dynamic Nacos/etcd upstream discovery, OpenTelemetry W3C tracing, 2-tier CDN with Singleflight, `gzip` / `brotli` / `zstd` negotiation, `lin-fn` serverless runtime, `loom-ui` ops dashboard, and Prometheus metrics.**
 
 - **100% Pure Lin**: Zero `unsafe`, zero FFI (`std.ffi` / `@Extern` / `@Link`), zero JVM/Node/CGO runtime dependencies.
-- **Embeddable Library + Standalone Single Binary**: Embed `lin_edge.EdgeEngine` / `EdgeServer` in any Lin application, or run the `lin-edge` CLI binary directly (`2.3 MB` stripped, `~4.4 MiB` idle RSS).
+- **Embeddable Library + Standalone Single Binary**: Embed `lin_edge.EdgeEngine` / `EdgeServer` / `EdgeTlsServer` / `EdgeTlcpServer` in any Lin application, or run the `lin-edge` CLI binary directly (`2.7 MiB` stripped, `~3.3 MiB` idle RSS).
 
 ## Architecture & Core Modules
 
@@ -16,9 +16,13 @@
 | L7 Router | `src/router.lin` | Zero-alloc exact / longest-prefix / wildcard `*` routing to static files, upstream pools, or `lin-fn` functions |
 | 2-Tier CDN & Singleflight | `src/cdn_cache.lin` | Bounded L1 LRU (`ETag`/`304`, `Range` `206`/`416`, `Cache-Control`), L2 `storage-kit` 4KB `PageCache` with CRC32C tamper detection, and concurrent `SingleflightGroup` origin-fetch coalescing |
 | Content Compression | `src/compress.lin` | RFC `Accept-Encoding` q-weight negotiation across `zstd` (`zstd-pure`), `br` (`brotli`), and `gzip`, with `Vary: Accept-Encoding` |
-| ACME & TLS / TLCP | `src/acme_tls.lin` | Strict HTTP-01 challenge token store (`[A-Za-z0-9_-]`) + SNI exact/wildcard `CertManager` supporting TLS 1.3 & GM/T 0024 dual-cert TLCP atomic hot-swap with monotonic `epoch` |
+| ACME & TLS / TLCP | `src/acme_tls.lin`, `src/tls_listener.lin` | Strict HTTP-01 challenge token store + real `EdgeTlsServer` (TLS 1.3 + optional mTLS `requireClientAuth`/`clientRootCaPem`) & `EdgeTlcpServer` (GM/T 0024 dual-cert TLCP 1.1) with zero-downtime certificate hot-swap |
+| WebSocket Reverse Proxy | `src/ws_proxy.lin` | RFC 6455 `Upgrade: websocket` + `Sec-WebSocket-Key` & SSRF validation, hop-by-hop stripping, bounded bidirectional tunnel with idle timeout, frame length & total relay caps |
+| HTTP/2 & gRPC Proxy | `src/grpc_proxy.lin` | `application/grpc` & `h2c`/ALPN `h2` routing, strict 5-byte length-prefixed frame validation, RFC 9112 chunked `grpc-status`/`grpc-message` trailer passthrough |
+| Streaming Proxy | `src/stream_proxy.lin` | Bounded 16 KiB chunked pass-through for multi-MiB request/response bodies avoiding full-body heap buffering while enforcing `maxBodyBytes` & anti-smuggling guards |
+| Dynamic Upstreams | `src/upstream.lin`, `src/discovery.lin` | `UpstreamWatcher` DIP trait, real `NacosUpstreamWatcher` (`nacos`) & `EtcdUpstreamWatcher` (`etcd`), `DynamicUpstreamSyncer`, atomic snapshot hot-swap with graceful draining |
+| OpenTelemetry Tracing | `src/tracing.lin` | W3C `traceparent`/`tracestate` propagation via `otel`, low-cardinality Server spans (route, cache HIT/MISS, upstream retries), bounded span retention, zero sensitive header leaks |
 | Serverless Runtime (`lin-fn`) | `src/lin_fn.lin` | Sandboxed `FnRuntime` with hard `WasmSandboxBudget` quotas (fuel, input/output bytes, timeout), versioned `Deploy` + atomic `Rollback`, cold/warm telemetry |
-| Upstream Proxy & LB | `src/upstream.lin` | `WeightedRoundRobin` / `LeastConn` pool, `resilience.CircuitBreaker`, idempotent retries, real TCP HTTP/1.1 forwarding with hop-by-hop stripping & `X-Forwarded-*`/`Via` injection |
 | Observability & Ops UI | `src/dashboard.lin` | Built-in `/_edge/dashboard` rendered with `loom-ui` (Lin Cyan light/dark theme) and `/metrics` via `prometheus` |
 | HTTP/1.1 Server | `src/server.lin` | Multi-coroutine Keep-Alive `EdgeServer` on `std.net.TcpListener` + `spawn` |
 | Standalone CLI | `cmd/lin-edge/main.lin` | Single-binary edge server (`[[bin]] name = "lin-edge"`) |

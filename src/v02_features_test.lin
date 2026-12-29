@@ -1,0 +1,1049 @@
+@file:When(BuildTarget.IS_TEST)
+
+import nacos
+import otel
+import std.net
+import std.strings
+import std.testing
+import std.time
+import tls
+
+fun ReadHttpFromTcp(var conn: net.TcpStream, maxBytes: I64) -> List[U8] {
+	let buf = List[U8].WithCapacity(4096)
+	for buf.Len() < maxBytes {
+		let rem = maxBytes - buf.Len()
+		let want = if rem > 16384 { 16384 } else { rem }
+		match conn.Read(buf, want) {
+			.Ok(n) => {
+				if n == 0 {
+					break
+				}
+			}
+			.Err(_) => break
+		}
+	}
+	buf
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV02Tls13AndMtlsTerminationWithCertHotSwap(t: ^testing.Test) {
+	// 1. Start loopback HTTP origin server echoing x-tls-client-cn & x-forwarded-proto
+	var originLn = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("origin listen failed: " + e.ToString())
+			return
+		}
+	}
+	defer originLn.Close()
+	let originPort = originLn.Port() as I64
+	let originTask = spawn {
+		var served: I64 = 0
+		for served < 2 {
+			var c = match originLn.Accept() {
+				.Ok(s) => s
+				.Err(_) => break
+			}
+			c.SetReadTimeout(time.Duration.FromMillis(5000))
+			let reqBuf = List[U8].WithCapacity(2048)
+			for !String.FromBytes(reqBuf.AsSlice()).Contains("\r\n\r\n") {
+				match c.Read(reqBuf, 2048) {
+					.Ok(n) => if n == 0 {
+						break
+					}
+					.Err(_) => break
+				}
+			}
+			let rawReq = String.FromBytes(reqBuf.AsSlice())
+			let hasCn = rawReq.ToAsciiLower().Contains("x-tls-client-cn: edge-client")
+			let hasHttps = rawReq.ToAsciiLower().Contains("x-forwarded-proto: https")
+			let hasTp = rawReq.ToAsciiLower().Contains("traceparent: 00-")
+			let body = "cn=" + (if hasCn { "ok" } else { "no" }) + ",proto=" +
+				(if hasHttps { "https" } else { "other" }) + ",tp=" +
+				(if hasTp { "ok" } else { "no" })
+			let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: " +
+				body.Len().ToString() + "\r\nConnection: close\r\n\r\n" + body
+			_ = WriteAllTcp(var c, resp.Bytes())
+			c.Close()
+			served += 1
+		}
+		served
+	}
+
+	// 2. Build Client Root CA + valid CA-signed client cert + rogue client cert
+	let clientCaKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let clientCaDer = match tls.BuildSignedEd25519CertDer(
+		clientCaKp,
+		"Edge Client CA",
+		clientCaKp.publicKey,
+		"Edge Client CA",
+		"20200101000000Z",
+		"20491231235959Z",
+		true,
+		[],
+		[],
+		33,
+		false,
+		false,
+		1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let clientCaPem = tls.EncodePemBlock("CERTIFICATE", clientCaDer)
+
+	let validCliKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let validCliDer = match tls.BuildSignedEd25519CertDer(
+		clientCaKp,
+		"Edge Client CA",
+		validCliKp.publicKey,
+		"edge-client",
+		"20200101000000Z",
+		"20491231235959Z",
+		false,
+		["edge-client"],
+		[],
+		1,
+		false,
+		true,
+		-1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let validCliCertPem = tls.EncodePemBlock("CERTIFICATE", validCliDer)
+	let validCliKeyPem = match tls.EncodeEd25519Pkcs8Pem(validCliKp.seed) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	let rogueCliKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let rogueCliDer = match tls.BuildSelfSignedEd25519CertDerWithExtensions(rogueCliKp, "rogue", ["rogue"], [], 1, false, true, -1) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let rogueCliCertPem = tls.EncodePemBlock("CERTIFICATE", rogueCliDer)
+	let rogueCliKeyPem = match tls.EncodeEd25519Pkcs8Pem(rogueCliKp.seed) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	// 3. Configure EdgeEngine + install TLS 1.3 mTLS cert #1 via PEM
+	var cfg = EdgeConfig.Default()
+	cfg.allowLoopbackUpstreams = true
+	cfg.upstreams = [
+		UpstreamPoolConfig{
+			name: "api"
+			policy: .WeightedRoundRobin
+			targets: [UpstreamTarget{ host: "127.0.0.1"; port: originPort; weight: 1 }]
+		},
+	]
+	cfg.routes = [
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/secure/"
+			target: .Upstream("api")
+			cacheTtlSec: 0
+		},
+	]
+	let engine = match EdgeEngine.New(cfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Fail-closed check: invalid PEM and requireClientAuth without CA must fail
+	t.Assert(engine.certs.InstallTls13Pem("localhost", "bad-pem", "bad-key", false, "", []).IsErr())
+
+	let srv1Raw = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let srv1CertPem = tls.EncodePemBlock("CERTIFICATE", srv1Raw.certChainDer[0])
+	let srv1KeyPem = match tls.EncodeEd25519Pkcs8Pem(srv1Raw.ed25519Seed) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(engine.certs
+		.InstallTls13Pem("localhost", srv1CertPem, srv1KeyPem, true, "", ["http/1.1"])
+		.IsErr())
+
+	let b1 = match engine.certs.InstallTls13Pem("localhost", srv1CertPem, srv1KeyPem, true, clientCaPem, ["http/1.1"]) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(b1.epoch, 1)
+
+	let tlsSrv = match EdgeTlsServer.Bind(engine, "127.0.0.1:0") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let tlsPort = tlsSrv.Port() as I64
+	tlsSrv.StartBackground()
+	defer tlsSrv.Shutdown()
+
+	let url = "https://127.0.0.1:" + tlsPort.ToString() + "/secure/ping"
+
+	// 3a. Valid mTLS client succeeds -> upstream observes verified x-tls-client-cn & traceparent
+	var goodCli = tls.TlsClientConfig.Default()
+	goodCli.serverName = "localhost"
+	t.Assert(goodCli.AddRootCaPem(srv1CertPem).IsOk())
+	goodCli.clientCertPem = validCliCertPem
+	goodCli.clientKeyPem = validCliKeyPem
+	let r1 = match tls.HttpsGetWithConfig(url, goodCli) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("valid TLS 1.3 mTLS request failed: " + e)
+			return
+		}
+	}
+	t.Equal(r1.statusCode, 200)
+	t.Equal(r1.BodyString(), "cn=ok,proto=https,tp=ok")
+
+	// 3b. Missing client cert -> fail-closed rejected
+	var noCertCli = tls.TlsClientConfig.Default()
+	noCertCli.serverName = "localhost"
+	t.Assert(noCertCli.AddRootCaPem(srv1CertPem).IsOk())
+	t.Assert(tls.HttpsGetWithConfig(url, noCertCli).IsErr())
+
+	// 3c. Rogue untrusted client cert -> fail-closed rejected
+	var rogueCli = tls.TlsClientConfig.Default()
+	rogueCli.serverName = "localhost"
+	t.Assert(rogueCli.AddRootCaPem(srv1CertPem).IsOk())
+	rogueCli.clientCertPem = rogueCliCertPem
+	rogueCli.clientKeyPem = rogueCliKeyPem
+	t.Assert(tls.HttpsGetWithConfig(url, rogueCli).IsErr())
+
+	// 4. Zero-downtime certificate hot-swap to cert #2 without restarting EdgeTlsServer!
+	let srv2Raw = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let srv2CertPem = tls.EncodePemBlock("CERTIFICATE", srv2Raw.certChainDer[0])
+	let srv2KeyPem = match tls.EncodeEd25519Pkcs8Pem(srv2Raw.ed25519Seed) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let b2 = match engine.certs.InstallTls13Pem("localhost", srv2CertPem, srv2KeyPem, true, clientCaPem, ["http/1.1"]) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(b2.epoch, 2)
+
+	var cliTrustingCert2 = tls.TlsClientConfig.Default()
+	cliTrustingCert2.serverName = "localhost"
+	t.Assert(cliTrustingCert2.AddRootCaPem(srv2CertPem).IsOk())
+	cliTrustingCert2.clientCertPem = validCliCertPem
+	cliTrustingCert2.clientKeyPem = validCliKeyPem
+	let r2 = match tls.HttpsGetWithConfig(url, cliTrustingCert2) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("post-hotswap TLS 1.3 mTLS request failed: " + e)
+			return
+		}
+	}
+	t.Equal(r2.statusCode, 200)
+	t.Equal(r2.BodyString(), "cn=ok,proto=https,tp=ok")
+
+	let servedCount = originTask.Join()
+	t.Equal(servedCount, 2)
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV02WebSocketReverseProxyAndGuards(t: ^testing.Test) {
+	// Unit guard checks: invalid Sec-WebSocket-Key & oversize frame header
+	let badWs = EdgeRequest.Simple("GET", "/ws")
+	badWs.headers.Set("upgrade", "websocket")
+	badWs.headers.Set("connection", "Upgrade")
+	badWs.headers.Set("sec-websocket-key", "not-24-chars")
+	badWs.headers.Set("sec-websocket-version", "13")
+	t.Assert(ValidateWebSocketUpgrade(badWs).IsErr())
+
+	// Oversize RFC 6455 16-bit extended frame length > maxFrameBytes(1024)
+	let bigFrameHdr: List[U8] = [0x82u8, 0x7Eu8, 0x10u8, 0x00u8] // 4096 bytes
+	t.Assert(ValidateWsFrameHeader(bigFrameHdr.AsSlice(), 1024).IsErr())
+
+	// Start loopback WebSocket echo upstream server
+	var wsUpLn = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer wsUpLn.Close()
+	let wsUpPort = wsUpLn.Port() as I64
+
+	let upTask = spawn {
+		var c = match wsUpLn.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		defer c.Close()
+		c.SetReadTimeout(time.Duration.FromMillis(5000))
+		let hdrBuf = List[U8].WithCapacity(1024)
+		for !String.FromBytes(hdrBuf.AsSlice()).Contains("\r\n\r\n") {
+			match c.Read(hdrBuf, 1024) {
+				.Ok(n) => if n == 0 {
+					return false
+				}
+				.Err(_) => return false
+			}
+		}
+		let reqStr = String.FromBytes(hdrBuf.AsSlice())
+		if !reqStr.Contains("Upgrade: websocket") ||
+				!reqStr.Contains("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==") {
+			return false
+		}
+		let resp101 = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+		if !WriteAllTcp(var c, resp101.Bytes()) {
+			return false
+		}
+		// Echo one small unmasked text frame back to client
+		let frameBuf = List[U8].WithCapacity(64)
+		match c.Read(frameBuf, 64) {
+			.Ok(n) => {
+				if n <= 0 {
+					return false
+				}
+				_ = WriteAllTcp(var c, frameBuf.AsSlice())
+				true
+			}
+			.Err(_) => false
+		}
+	}
+
+	var cfg = EdgeConfig.Default()
+	cfg.allowLoopbackUpstreams = true
+	cfg.wsIdleTimeoutMs = 2000
+	cfg.upstreams = [
+		UpstreamPoolConfig{
+			name: "ws-pool"
+			policy: .WeightedRoundRobin
+			targets: [UpstreamTarget{ host: "127.0.0.1"; port: wsUpPort; weight: 1 }]
+		},
+	]
+	cfg.routes = [
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/ws"
+			target: .Upstream("ws-pool")
+			cacheTtlSec: 0
+		},
+	]
+	let engine = match EdgeEngine.New(cfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let srv = match EdgeServer.Bind(engine, "127.0.0.1:0") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let port = srv.Port()
+	srv.StartBackground()
+	defer srv.Shutdown()
+
+	// 1. Valid WebSocket upgrade + bidirectional frame echo
+	var cli = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer cli.Close()
+	cli.SetReadTimeout(time.Duration.FromMillis(5000))
+
+	let wsReq = "GET /ws/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	t.Assert(WriteAllTcp(var cli, wsReq.Bytes()))
+
+	let rx = List[U8].WithCapacity(512)
+	for !String.FromBytes(rx.AsSlice()).Contains("\r\n\r\n") {
+		match cli.Read(rx, 512) {
+			.Ok(n) => if n == 0 {
+				break
+			}
+			.Err(_) => break
+		}
+	}
+	let hsResp = String.FromBytes(rx.AsSlice())
+	t.Assert(hsResp.Contains("101 Switching Protocols"))
+	t.Assert(hsResp.Contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
+
+	// Send RFC 6455 small text frame: FIN|TEXT (0x81), len=5, "hello"
+	let wsFrame: List[U8] = [0x81u8, 0x05u8, b'h', b'e', b'l', b'l', b'o']
+	t.Assert(WriteAllTcp(var cli, wsFrame.AsSlice()))
+
+	let echoBuf = List[U8].WithCapacity(64)
+	match cli.Read(echoBuf, 64) {
+		.Ok(n) => {
+			t.Equal(n, 7)
+			t.Assert(echoBuf.AsSlice() == wsFrame.AsSlice())
+		}
+		.Err(e) => t.Fail("ws echo read failed: " + e.ToString())
+	}
+	cli.Close()
+	t.Assert(upTask.Join())
+
+	// 2. Malformed Sec-WebSocket-Key through live EdgeServer rejected with 400
+	var badCli = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer badCli.Close()
+	badCli.SetReadTimeout(time.Duration.FromMillis(3000))
+	let badWsWire = "GET /ws/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: badkey\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	t.Assert(WriteAllTcp(var badCli, badWsWire.Bytes()))
+	let badResp = String.FromBytes(ReadHttpFromTcp(var badCli, 2048).AsSlice())
+	t.Assert(badResp.Contains("HTTP/1.1 400"))
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV02StreamingLargeBody2MiBAndOversizeCap(t: ^testing.Test) {
+	let payloadSize: I64 = 2_097_152 // 2 MiB
+	let payload = List[U8].WithCapacity(payloadSize)
+	var pi: I64 = 0
+	for pi < payloadSize {
+		payload.Push((pi * 31 + 7 & 0xFF) as U8)
+		pi += 1
+	}
+
+	// Start loopback streaming echo upstream that reads 2 MiB and echoes 2 MiB back
+	var upLn = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer upLn.Close()
+	let upPort = upLn.Port() as I64
+
+	let upTask = spawn {
+		var c = match upLn.Accept() {
+			.Ok(s) => s
+			.Err(_) => return -1
+		}
+		defer c.Close()
+		c.SetReadTimeout(time.Duration.FromMillis(15000))
+		c.SetWriteTimeout(time.Duration.FromMillis(15000))
+
+		let hdr = List[U8].WithCapacity(2048)
+		var hdrEnd: I64 = -1
+		for hdrEnd < 0 {
+			match c.Read(hdr, 2048) {
+				.Ok(n) => if n == 0 {
+					return -2
+				}
+				.Err(_) => return -3
+			}
+			let s = String.FromBytes(hdr.AsSlice())
+			if let .Some(idx) = s.IndexOf("\r\n\r\n") {
+				hdrEnd = idx
+			}
+		}
+		let received = List[U8].WithCapacity(payloadSize)
+		let bodyStart = hdrEnd + 4
+		if hdr.Len() > bodyStart {
+			received.AppendSlice(hdr.AsSlice()[bodyStart..hdr.Len()])
+		}
+		for received.Len() < payloadSize {
+			let rem = payloadSize - received.Len()
+			let want = if rem > 32768 { 32768 } else { rem }
+			match c.Read(received, want) {
+				.Ok(n) => if n == 0 {
+					break
+				}
+				.Err(_) => break
+			}
+		}
+		let respHead = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: " +
+			received.Len().ToString() + "\r\nConnection: close\r\n\r\n"
+		if !WriteAllTcp(var c, respHead.Bytes()) {
+			return -4
+		}
+		if !WriteAllTcp(var c, received.AsSlice()) {
+			return -5
+		}
+		received.Len()
+	}
+
+	var cfg = EdgeConfig.Default()
+	cfg.allowLoopbackUpstreams = true
+	cfg.maxBodyBytes = 4_194_304 // 4 MiB limit
+	cfg.streamThresholdBytes = 262_144 // 256 KiB streaming threshold
+	cfg.upstreams = [
+		UpstreamPoolConfig{
+			name: "blob"
+			policy: .WeightedRoundRobin
+			targets: [UpstreamTarget{ host: "127.0.0.1"; port: upPort; weight: 1 }]
+		},
+	]
+	cfg.routes = [
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/upload/"
+			target: .Upstream("blob")
+			cacheTtlSec: 0
+		},
+	]
+	let engine = match EdgeEngine.New(cfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let srv = match EdgeServer.Bind(engine, "127.0.0.1:0") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let port = srv.Port()
+	srv.StartBackground()
+	defer srv.Shutdown()
+
+	// 1. Stream 2 MiB POST -> verify byte-for-byte identical 2 MiB response + X-Edge-Stream: true
+	var cli = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer cli.Close()
+	cli.SetReadTimeout(time.Duration.FromMillis(15000))
+	cli.SetWriteTimeout(time.Duration.FromMillis(15000))
+
+	let reqHead = "POST /upload/big.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
+		payloadSize.ToString() + "\r\nConnection: close\r\n\r\n"
+	t.Assert(WriteAllTcp(var cli, reqHead.Bytes()))
+	t.Assert(WriteAllTcp(var cli, payload.AsSlice()))
+
+	let fullResp = ReadHttpFromTcp(var cli, payloadSize + 4096)
+	let delim = "\r\n\r\n".Bytes()
+	var splitPos: I64 = -1
+	var si: I64 = 0
+	for si <= fullResp.Len() - 4 {
+		if fullResp[si] == delim[0] && fullResp[si + 1] == delim[1] &&
+				fullResp[si + 2] == delim[2] && fullResp[si + 3] == delim[3] {
+			splitPos = si
+			break
+		}
+		si += 1
+	}
+	t.Assert(splitPos > 0)
+	let respHeaders = String.FromBytes(fullResp.AsSlice()[0..splitPos])
+	t.Assert(respHeaders.Contains("HTTP/1.1 200 OK"))
+	t.Assert(respHeaders.Contains("X-Edge-Stream: true"))
+	let echoedBody = fullResp.AsSlice()[splitPos + 4..fullResp.Len()]
+	t.Equal(echoedBody.Len(), payloadSize)
+	t.Assert(echoedBody == payload.AsSlice())
+	t.Equal(upTask.Join(), payloadSize)
+
+	// 2. Oversize Content-Length (> 4 MiB) rejected immediately with 413 before buffering
+	var bigCli = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer bigCli.Close()
+	bigCli.SetReadTimeout(time.Duration.FromMillis(3000))
+	let overReq = "POST /upload/too-big.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5000000\r\nConnection: close\r\n\r\n"
+	t.Assert(WriteAllTcp(var bigCli, overReq.Bytes()))
+	let overResp = String.FromBytes(ReadHttpFromTcp(var bigCli, 2048).AsSlice())
+	t.Assert(overResp.Contains("HTTP/1.1 413"))
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV02GrpcFrameProxyAndTrailerPassthrough(t: ^testing.Test) {
+	// 1. Unit checks: 5-byte gRPC frame codec + fail-closed invalid flag / oversize / truncated
+	let msg = "hello-grpc-proto".Bytes()
+	let framed = match EncodeGrpcFrame(false, msg, 1024) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(framed.Len(), 5 + msg.Len())
+	let dec = match DecodeGrpcFrames(framed.AsSlice(), 1024) {
+		.Ok(fs) => fs
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(dec.Len(), 1)
+	t.Equal(dec[0].compressed, false)
+	t.Assert(dec[0].payload.AsSlice() == msg)
+
+	// Invalid compression flag (2) must fail closed
+	let badFlag: List[U8] = [2u8, 0u8, 0u8, 0u8, 1u8, b'a']
+	t.Assert(DecodeGrpcFrames(badFlag.AsSlice(), 1024).IsErr())
+	// Oversize frame must fail closed
+	t.Assert(DecodeGrpcFrames(framed.AsSlice(), 4).IsErr())
+	// Truncated frame must fail closed
+	t.Assert(DecodeGrpcFrames(framed.AsSlice()[0..framed.Len() - 1], 1024).IsErr())
+
+	// 2. Live loopback gRPC upstream returning chunked 5-byte frame + RFC 9112 grpc-status/grpc-message trailers
+	var grpcLn = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer grpcLn.Close()
+	let grpcPort = grpcLn.Port() as I64
+
+	let respFrame = match EncodeGrpcFrame(false, "reply-payload".Bytes(), 1024) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let grpcTask = spawn {
+		var c = match grpcLn.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		defer c.Close()
+		c.SetReadTimeout(time.Duration.FromMillis(5000))
+		let inBuf = List[U8].WithCapacity(1024)
+		for !String.FromBytes(inBuf.AsSlice()).Contains("\r\n\r\n") {
+			match c.Read(inBuf, 1024) {
+				.Ok(n) => if n == 0 {
+					return false
+				}
+				.Err(_) => return false
+			}
+		}
+		let inStr = String.FromBytes(inBuf.AsSlice()).ToAsciiLower()
+		if !inStr.Contains("content-type: application/grpc") || !inStr.Contains("te: trailers") {
+			return false
+		}
+		// Chunked response with 5-byte gRPC frame + trailers (grpc-status + grpc-message)
+		let chunkHex = "12" // 18 bytes = 5 + 13 ("reply-payload")
+		let head = "HTTP/1.1 200 OK\r\nContent-Type: application/grpc+proto\r\nTransfer-Encoding: chunked\r\nTrailer: grpc-status, grpc-message\r\n\r\n" +
+			chunkHex + "\r\n"
+		let tail = "\r\n0\r\ngrpc-status: 7\r\ngrpc-message: permission%20denied\r\n\r\n"
+		_ = WriteAllTcp(var c, head.Bytes())
+		_ = WriteAllTcp(var c, respFrame.AsSlice())
+		_ = WriteAllTcp(var c, tail.Bytes())
+		true
+	}
+
+	var cfg = EdgeConfig.Default()
+	cfg.allowLoopbackUpstreams = true
+	cfg.upstreams = [
+		UpstreamPoolConfig{
+			name: "grpc-svc"
+			policy: .WeightedRoundRobin
+			targets: [UpstreamTarget{ host: "127.0.0.1"; port: grpcPort; weight: 1 }]
+		},
+	]
+	cfg.routes = [
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/demo.EchoService/"
+			target: .Upstream("grpc-svc")
+			cacheTtlSec: 60
+		},
+	]
+	let engine = match EdgeEngine.New(cfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Valid gRPC request through EdgeEngine
+	let gReq = EdgeRequest.Simple("POST", "/demo.EchoService/SayHello")
+	gReq.headers.Set("content-type", "application/grpc+proto")
+	gReq.body.AppendAll(framed)
+	let gResp = engine.HandleRequest(gReq)
+	t.Equal(gResp.status, 200)
+	t.Equal(gResp.headers.GetOr("grpc-status", ""), "7")
+	t.Equal(gResp.headers.GetOr("grpc-message", ""), "permission%20denied")
+	t.Assert(gResp.body.AsSlice() == respFrame.AsSlice())
+	t.Assert(grpcTask.Join())
+
+	// Malformed inbound gRPC frame rejected fail-closed with 400 before hitting upstream
+	let badGReq = EdgeRequest.Simple("POST", "/demo.EchoService/SayHello")
+	badGReq.headers.Set("content-type", "application/grpc")
+	badGReq.body.AppendAll(badFlag)
+	let badGResp = engine.HandleRequest(badGReq)
+	t.Equal(badGResp.status, 400)
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV02DynamicUpstreamHotSwapAndDiscoveryAdapters(t: ^testing.Test) {
+	// 1. Test Nacos & etcd pure mapping helpers
+	let nInsts: List[nacos.ServiceInstance] = [
+		nacos.ServiceInstance{
+			ip: "10.0.0.1"
+			port: 8080
+			weight: 3.0
+			healthy: true
+		},
+		nacos.ServiceInstance{
+			ip: "10.0.0.2"
+			port: 8081
+			weight: 2.0
+			healthy: false
+		},
+	]
+	let mappedNacos = match MapNacosInstancesToTargets(nInsts) {
+		.Ok(ts) => ts
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(mappedNacos.Len(), 1)
+	t.Equal(mappedNacos[0].host, "10.0.0.1")
+	t.Equal(mappedNacos[0].port, 8080)
+	t.Equal(mappedNacos[0].weight, 3)
+
+	let e1 = match ParseEtcdEndpointValue("10.0.0.5:9090:4") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(e1.host, "10.0.0.5")
+	t.Equal(e1.port, 9090)
+	t.Equal(e1.weight, 4)
+	let e2 = match ParseEtcdEndpointValue("[::1]:8443:2") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(e2.host, "::1")
+	t.Equal(e2.port, 8443)
+	t.Assert(ParseEtcdEndpointValue("bad-no-port").IsErr())
+
+	// 2. Live loopback dynamic upstream snapshot hot-swap (origin-v1 -> origin-v2) + graceful drain!
+	var ln1 = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer ln1.Close()
+	let p1 = ln1.Port() as I64
+
+	var ln2 = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer ln2.Close()
+	let p2 = ln2.Port() as I64
+
+	let t1 = spawn {
+		var c = match ln1.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		defer c.Close()
+		let tmp = List[U8].WithCapacity(512)
+		_ = c.Read(tmp, 512)
+		let resp = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\norigin-v1"
+		WriteAllTcp(var c, resp.Bytes())
+	}
+	let t2 = spawn {
+		var c = match ln2.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		defer c.Close()
+		let tmp = List[U8].WithCapacity(512)
+		_ = c.Read(tmp, 512)
+		let resp = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\norigin-v2"
+		WriteAllTcp(var c, resp.Bytes())
+	}
+
+	var cfg = EdgeConfig.Default()
+	cfg.allowLoopbackUpstreams = true
+	cfg.upstreams = [
+		UpstreamPoolConfig{
+			name: "dyn"
+			policy: .WeightedRoundRobin
+			targets: [UpstreamTarget{ host: "127.0.0.1"; port: p1; weight: 1 }]
+		},
+	]
+	cfg.routes = [
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/dyn/"
+			target: .Upstream("dyn")
+			cacheTtlSec: 0
+		},
+	]
+	let engine = match EdgeEngine.New(cfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pool = match engine.pools.Get("dyn") {
+		.Some(p) => p
+		.None => {
+			t.Fail("missing dyn pool")
+			return
+		}
+	}
+
+	// Request #1 hits origin-v1
+	let r1 = engine.HandleRequest(EdgeRequest.Simple("GET", "/dyn/hello"))
+	t.Equal(r1.status, 200)
+	t.Equal(String.FromBytes(r1.body.AsSlice()), "origin-v1")
+	t.Assert(t1.Join())
+
+	// Simulate an in-flight connection on origin-v1 while swapping snapshot to origin-v2
+	let inflight = match pool.PickNodeTarget() {
+		.Some(p) => p
+		.None => {
+			t.Fail("expected node")
+			return
+		}
+	}
+	let watcher = StaticSnapshotWatcher.New(
+		"test-discovery",
+		[UpstreamTarget{ host: "127.0.0.1"; port: p2; weight: 1 }],
+	)
+	let syncer = DynamicUpstreamSyncer.New(pool, watcher)
+	let newEpoch = match syncer.SyncOnce() {
+		.Ok(ep) => ep
+		.Err(e) => {
+			t.Fail("SyncOnce failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(newEpoch, 2)
+	// Old node with in-flight request is draining (graceful drain)
+	t.Equal(pool.DrainingCount(), 1)
+
+	// Request #2 immediately routes to origin-v2
+	let r2 = engine.HandleRequest(EdgeRequest.Simple("GET", "/dyn/hello"))
+	t.Equal(r2.status, 200)
+	t.Equal(String.FromBytes(r2.body.AsSlice()), "origin-v2")
+	t.Assert(t2.Join())
+
+	// Finishing in-flight connection on old node completes graceful drain
+	pool.FinishNodeTarget(inflight.1, true)
+	t.Equal(pool.DrainingCount(), 0)
+
+	// Fail-closed: invalid snapshot (empty) leaves pool untouched at epoch 2
+	watcher.SetTargets([])
+	t.Assert(syncer.SyncOnce().IsErr())
+	t.Equal(pool.SnapshotEpoch(), 2)
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV02OtelTraceparentPropagationAndLowCardinalitySpans(t: ^testing.Test) {
+	var upLn = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer upLn.Close()
+	let upPort = upLn.Port() as I64
+
+	let parentTraceId = "4bf92f3577b34da6a3ce929d0e0e4736"
+	let parentSpanId = "00f067aa0ba902b7"
+	let inboundTp = "00-" + parentTraceId + "-" + parentSpanId + "-01"
+
+	let upTask = spawn {
+		var c = match upLn.Accept() {
+			.Ok(s) => s
+			.Err(_) => return ""
+		}
+		defer c.Close()
+		let buf = List[U8].WithCapacity(1024)
+		for !String.FromBytes(buf.AsSlice()).Contains("\r\n\r\n") {
+			match c.Read(buf, 1024) {
+				.Ok(n) => if n == 0 {
+					break
+				}
+				.Err(_) => break
+			}
+		}
+		let raw = String.FromBytes(buf.AsSlice())
+		let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: public, max-age=60\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"ok\":true  }"
+		_ = WriteAllTcp(var c, resp.Bytes())
+		raw
+	}
+
+	var cfg = EdgeConfig.Default()
+	cfg.allowLoopbackUpstreams = true
+	cfg.upstreams = [
+		UpstreamPoolConfig{
+			name: "traced-api"
+			policy: .WeightedRoundRobin
+			targets: [UpstreamTarget{ host: "127.0.0.1"; port: upPort; weight: 1 }]
+		},
+	]
+	cfg.routes = [
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/api/"
+			target: .Upstream("traced-api")
+			cacheTtlSec: 60
+		},
+	]
+	let engine = match EdgeEngine.New(cfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Request #1 (cache MISS) with W3C traceparent + sensitive auth header + high-cardinality query
+	let req1 = EdgeRequest.Simple("GET", "/api/items?user_id=999999")
+	req1.headers.Set("traceparent", inboundTp)
+	req1.headers.Set("authorization", "Bearer top-secret-token")
+	let resp1 = engine.HandleRequest(req1)
+	t.Equal(resp1.status, 200)
+	t.Equal(resp1.headers.GetOr("X-Cache", ""), "MISS")
+	let outTp1 = resp1.headers.GetOr("traceparent", "")
+	t.Assert(outTp1.StartsWith("00-" + parentTraceId + "-"))
+	t.Assert(outTp1 != inboundTp) // Child span ID must differ from parent span ID
+
+	// Verify upstream received propagated child traceparent with same trace ID
+	let upSeenRaw = upTask.Join()
+	t.Assert(upSeenRaw.Contains("traceparent: " + outTp1))
+
+	// Request #2 (cache HIT)
+	let req2 = EdgeRequest.Simple("GET", "/api/items?user_id=999999")
+	req2.headers.Set("traceparent", inboundTp)
+	let resp2 = engine.HandleRequest(req2)
+	t.Equal(resp2.status, 200)
+	t.Equal(resp2.headers.GetOr("X-Cache", ""), "HIT")
+
+	// Inspect completed OpenTelemetry spans (low-cardinality route, cache HIT/MISS, zero secret leak)
+	let spans = engine.tracer.CompletedSpans()
+	t.Equal(spans.Len(), 2)
+	t.Equal(spans[0].name, "GET /api/")
+	t.Equal(spans[0].context.traceId.ToHex(), parentTraceId)
+	t.Equal(spans[0].parentSpanId.ToHex(), parentSpanId)
+
+	var foundMiss = false
+	var foundRoute = false
+	for attr in spans[0].attributes {
+		if attr.key == "lin_edge.cache.status" && attr.value == otel.AttrValue.Str("MISS") {
+			foundMiss = true
+		}
+		if attr.key == "http.route" && attr.value == otel.AttrValue.Str("/api/") {
+			foundRoute = true
+		}
+		// Never leak high-cardinality query or sensitive auth tokens into span attributes!
+		t.Assert(attr.key != "authorization")
+		match attr.value {
+			.Str(sv) => {
+				t.Assert(!sv.Contains("top-secret-token"))
+				t.Assert(!sv.Contains("999999"))
+			}
+			_ => {}
+		}
+	}
+	t.Assert(foundMiss)
+	t.Assert(foundRoute)
+
+	var foundHit = false
+	for attr in spans[1].attributes {
+		if attr.key == "lin_edge.cache.status" && attr.value == otel.AttrValue.Str("HIT") {
+			foundHit = true
+		}
+	}
+	t.Assert(foundHit)
+}

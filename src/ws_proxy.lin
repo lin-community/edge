@@ -1,0 +1,540 @@
+//! WebSocket reverse proxy (`Upgrade: websocket` + `Connection: Upgrade`, strict RFC 6455
+//! `Sec-WebSocket-Key` & SSRF validation, hop-by-hop stripping, and bounded bidirectional tunnel).
+
+import bytes
+import core.atomic
+import std.encoding
+import std.net
+import std.strings
+import std.time
+import tls
+
+/// Safety and resource limits for WebSocket reverse-proxy tunnels.
+pub struct WebSocketProxyLimits {
+	/// Idle read/write timeout per socket operation in milliseconds.
+	pub idleTimeoutMs: I64 = 15000
+	/// Maximum cumulative bytes relayed across both directions per tunnel.
+	pub maxRelayBytes: I64 = 16_777_216
+	/// Maximum allowed RFC 6455 single-frame payload length in bytes.
+	pub maxFrameBytes: I64 = 1_048_576
+	/// Bounded per-read chunk buffer size in bytes.
+	pub chunkBytes: I64 = 16384
+}
+
+def WebSocketProxyLimits {
+	pub fun Default() -> WebSocketProxyLimits {
+		WebSocketProxyLimits{}
+	}
+}
+
+/// Returns `true` if `req` is an HTTP/1.1 WebSocket upgrade handshake (`GET` + `Upgrade: websocket`
+/// + `Connection` containing `"upgrade"`).
+pub fun IsWebSocketUpgradeRequest(req: EdgeRequest) -> Bool {
+	if req.method != "GET" {
+		return false
+	}
+	let up = req.Header("upgrade").ToAsciiLower().Trim()
+	if up != "websocket" {
+		return false
+	}
+	let conn = req.Header("connection").ToAsciiLower()
+	conn.Contains("upgrade")
+}
+
+/// Strictly validates RFC 6455 §4.1 client upgrade headers (`Sec-WebSocket-Key` = 16 random bytes
+/// Base64-encoded as 24 chars, `Sec-WebSocket-Version` = `"13"`, no CTL/CRLF injection).
+pub fun ValidateWebSocketUpgrade(req: EdgeRequest) -> Unit ! EdgeError {
+	if !IsWebSocketUpgradeRequest(req) {
+		return .Err(EdgeError.New(.BadRequest, "not a WebSocket upgrade request"))
+	}
+	let key = req.Header("sec-websocket-key").Trim()
+	if key.Len() != 24 || ContainsCtlOrCrLf(key.Bytes()) {
+		return .Err(EdgeError.New(.BadRequest, "invalid Sec-WebSocket-Key length or characters"))
+	}
+	let decoded = match encoding.Base64Decode(key) {
+		.Ok(bs) => bs
+		.Err(_) => return .Err(EdgeError.New(.BadRequest, "Sec-WebSocket-Key is not valid base64"))
+	}
+	if decoded.Len() != 16 {
+		return .Err(EdgeError.New(.BadRequest, "Sec-WebSocket-Key must decode to exactly 16 bytes"))
+	}
+	let ver = req.Header("sec-websocket-version").Trim()
+	if ver != "13" {
+		return .Err(EdgeError.New(.BadRequest, "unsupported Sec-WebSocket-Version (expected 13)"))
+	}
+	.Ok(.())
+}
+
+/// Validates an RFC 6455 WebSocket frame header's declared payload length against `maxFrameBytes`.
+pub fun ValidateWsFrameHeader(buf: Slice[U8], maxFrameBytes: I64) -> Unit ! EdgeError {
+	if buf.Len() < 2 {
+		return .Ok(.())
+	}
+	let len7 = (buf[1] & 0x7Fu8) as I64
+	var payloadLen = len7
+	if len7 == 126 {
+		if buf.Len() < 4 {
+			return .Ok(.())
+		}
+		payloadLen = ((buf[2] as I64) << 8) | (buf[3] as I64)
+	} else if len7 == 127 {
+		if buf.Len() < 10 {
+			return .Ok(.())
+		}
+		// Reject MSB set (RFC 6455 §5.2 forbids 64-bit lengths with MSB=1).
+		if (buf[2] & 0x80u8) != 0u8 {
+			return .Err(EdgeError.New(.BadRequest, "invalid 64-bit WebSocket frame length (MSB set)"))
+		}
+		var acc: I64 = 0
+		var i: I64 = 2
+		for i < 10 {
+			if acc > (0x7FFFFFFFFFFFFFFF >> 8) {
+				return .Err(EdgeError.New(.PayloadTooLarge, "WebSocket frame length overflow"))
+			}
+			acc = (acc << 8) | (buf[i] as I64)
+			i += 1
+		}
+		payloadLen = acc
+	}
+	if payloadLen > maxFrameBytes {
+		return .Err(EdgeError.New(.PayloadTooLarge, "WebSocket frame payload exceeds maxFrameBytes"))
+	}
+	.Ok(.())
+}
+
+/// Builds an outbound HTTP/1.1 WebSocket Upgrade request for `upstreamHostPort`, preserving
+/// required RFC 6455 headers, stripping unrelated hop-by-hop headers, and forwarding `traceparent`.
+pub fun BuildWebSocketUpstreamRequest(
+	req: EdgeRequest,
+	upstreamHostPort: String,
+	traceparent: String,
+	forwardedProto: String,
+) -> List[U8] {
+	let sb = StringBuilder.WithCapacity(384)
+	sb.Append("GET ")
+	sb.Append(req.target)
+	sb.Append(" HTTP/1.1\r\n")
+	sb.Append("Host: ")
+	sb.Append(upstreamHostPort)
+	sb.Append("\r\n")
+	sb.Append("Connection: Upgrade\r\n")
+	sb.Append("Upgrade: websocket\r\n")
+	sb.Append("Sec-WebSocket-Key: ")
+	sb.Append(req.Header("sec-websocket-key").Trim())
+	sb.Append("\r\n")
+	sb.Append("Sec-WebSocket-Version: 13\r\n")
+
+	var xff = req.clientIp
+	for k in req.headers.Keys() {
+		if k == "host" || k == "content-length" || IsHopByHopHeader(k) ||
+				k == "sec-websocket-key" || k == "sec-websocket-version" ||
+				(traceparent.Len() > 0 && k == "traceparent") {
+			continue
+		}
+		let v = req.headers.GetOr(k, "")
+		if k == "x-forwarded-for" {
+			if v.Len() > 0 {
+				xff = v + ", " + req.clientIp
+			}
+			continue
+		}
+		sb.Append(k)
+		sb.Append(": ")
+		sb.Append(v)
+		sb.Append("\r\n")
+	}
+	if traceparent.Len() > 0 && !ContainsCtlOrCrLf(traceparent.Bytes()) {
+		sb.Append("traceparent: ")
+		sb.Append(traceparent)
+		sb.Append("\r\n")
+	}
+	let proto = if forwardedProto.Len() > 0 {
+		forwardedProto
+	} else {
+		"http"
+	}
+	sb.Append("X-Forwarded-For: ")
+	sb.Append(xff)
+	sb.Append("\r\nX-Forwarded-Proto: ")
+	sb.Append(proto)
+	sb.Append("\r\nVia: 1.1 lin-edge\r\n\r\n")
+	let s = sb.Build()
+	let out = List[U8].WithCapacity(s.Len())
+	out.AppendSlice(s.Bytes())
+	out
+}
+
+/// Result of reading the upstream `101 Switching Protocols` response head.
+struct WsHandshakeHead {
+	status: I64
+	headerWire: List[U8]
+	leftover: List[U8]
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun ReadWsUpstreamHandshake(var upConn: net.TcpStream, maxHeaderBytes: I64) -> WsHandshakeHead ! EdgeError {
+	let buf = List[U8].WithCapacity(512)
+	let delim = "\r\n\r\n".Bytes()
+	var hdrEnd: I64 = -1
+	for hdrEnd < 0 {
+		let rem = maxHeaderBytes - buf.Len()
+		if rem <= 0 {
+			return .Err(EdgeError.New(.UpstreamError, "WebSocket upstream handshake headers exceed limit"))
+		}
+		let toRead = if rem > 4096 { 4096 } else { rem }
+		match upConn.Read(buf, toRead) {
+			.Ok(n) => {
+				if n == 0 {
+					return .Err(EdgeError.New(.UpstreamError, "WebSocket upstream EOF before 101 headers"))
+				}
+			}
+			.Err(e) => return .Err(EdgeError.New(.UpstreamError, "WebSocket upstream read failed: " + e.ToString()))
+		}
+		hdrEnd = bytes.FindBytesSlice(buf.AsSlice(), delim)
+	}
+	let lineEnd = FindCrlfFrom(buf.AsSlice(), 0)
+	if lineEnd <= 0 {
+		return .Err(EdgeError.New(.UpstreamError, "malformed WebSocket upstream status line"))
+	}
+	let statusLine = String.FromBytes(buf.AsSlice()[0..lineEnd])
+	let sp1 = match statusLine.IndexOf(" ") {
+		.Some(i) => i
+		.None => return .Err(EdgeError.New(.UpstreamError, "malformed WebSocket upstream status line"))
+	}
+	let rest = statusLine.Slice(sp1 + 1, statusLine.Len())
+	let codeStr = match rest.IndexOf(" ") {
+		.Some(i) => rest.Slice(0, i)
+		.None => rest
+	}
+	let status = match ParseStrictDecimalI64(codeStr) {
+		.Some(c) => c
+		.None => return .Err(EdgeError.New(.UpstreamError, "invalid WebSocket upstream status code"))
+	}
+	let headLen = hdrEnd + 4
+	let headerWire = List[U8].WithCapacity(headLen)
+	headerWire.AppendSlice(buf.AsSlice()[0..headLen])
+	let leftoverLen = buf.Len() - headLen
+	let leftover = List[U8].WithCapacity(leftoverLen)
+	if leftoverLen > 0 {
+		leftover.AppendSlice(buf.AsSlice()[headLen..buf.Len()])
+	}
+	.Ok(WsHandshakeHead{ status: status; headerWire: headerWire; leftover: leftover })
+}
+
+/// Proxies a validated WebSocket Upgrade request over plaintext TCP with SSRF check,
+/// hop-by-hop stripping, bounded bidirectional relay, idle timeout, and total-bytes cap.
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub fun ProxyWebSocketOverTcp(
+	var clientConn: net.TcpStream,
+	initialClientBytes: Slice[U8],
+	pool: UpstreamPool,
+	req: EdgeRequest,
+	limits: WebSocketProxyLimits,
+	traceparent: String,
+) -> I64 ! EdgeError {
+	try ValidateWebSocketUpgrade(req)
+	let picked = match pool.PickNodeTarget() {
+		.Some(p) => p
+		.None => return .Err(EdgeError.New(.UpstreamError, "no healthy upstream targets for WebSocket"))
+	}
+	try ValidateUpstreamHost(picked.0, pool.AllowLoopback())
+	let addrStr = picked.1
+	let addr = match net.SocketAddr.Parse(addrStr) {
+		.Some(a) => a
+		.None => {
+			pool.FinishNodeTarget(addrStr, false)
+			return .Err(EdgeError.New(.UpstreamError, "invalid WebSocket upstream addr"))
+		}
+	}
+	var upConn = match net.TcpStream.Connect(addr) {
+		.Ok(s) => s
+		.Err(e) => {
+			pool.FinishNodeTarget(addrStr, false)
+			return .Err(EdgeError.New(.UpstreamError, "WebSocket upstream connect failed: " + e.ToString()))
+		}
+	}
+	defer upConn.Close()
+	let idleDur = time.Duration.FromMillis(if limits.idleTimeoutMs > 0 {
+		limits.idleTimeoutMs
+	} else {
+		15000
+	})
+	upConn.SetReadTimeout(idleDur)
+	upConn.SetWriteTimeout(idleDur)
+	clientConn.SetReadTimeout(idleDur)
+	clientConn.SetWriteTimeout(idleDur)
+
+	let upReqWire = BuildWebSocketUpstreamRequest(req, addrStr, traceparent, "http")
+	if !WriteAllTcp(var upConn, upReqWire.AsSlice()) {
+		pool.FinishNodeTarget(addrStr, false)
+		return .Err(EdgeError.New(.UpstreamError, "failed writing WebSocket upgrade request to upstream"))
+	}
+	let hs = match ReadWsUpstreamHandshake(var upConn, 32768) {
+		.Ok(h) => h
+		.Err(e) => {
+			pool.FinishNodeTarget(addrStr, false)
+			return .Err(e)
+		}
+	}
+	if !WriteAllTcp(var clientConn, hs.headerWire.AsSlice()) {
+		pool.FinishNodeTarget(addrStr, false)
+		return .Err(EdgeError.New(.Io, "failed writing WebSocket upgrade response to client"))
+	}
+	if hs.status != 101 {
+		pool.FinishNodeTarget(addrStr, hs.status < 500)
+		return .Ok(hs.status)
+	}
+
+	let totalRelayed = box atomic.I64.New(0)
+	let doneFlag = box atomic.Bool.New(false)
+	let chunkSz = if limits.chunkBytes > 0 && limits.chunkBytes <= 65536 {
+		limits.chunkBytes
+	} else {
+		16384
+	}
+	let maxRelay = if limits.maxRelayBytes > 0 {
+		limits.maxRelayBytes
+	} else {
+		16_777_216
+	}
+
+	// Flush any pre-buffered bytes from both sides after handshake headers.
+	if hs.leftover.Len() > 0 {
+		try ValidateWsFrameHeader(hs.leftover.AsSlice(), limits.maxFrameBytes)
+		if !WriteAllTcp(var clientConn, hs.leftover.AsSlice()) {
+			pool.FinishNodeTarget(addrStr, true)
+			return .Ok(101)
+		}
+		_ = (*totalRelayed).FetchAdd(hs.leftover.Len())
+	}
+	if initialClientBytes.Len() > 0 {
+		try ValidateWsFrameHeader(initialClientBytes, limits.maxFrameBytes)
+		if !WriteAllTcp(var upConn, initialClientBytes) {
+			pool.FinishNodeTarget(addrStr, true)
+			return .Ok(101)
+		}
+		_ = (*totalRelayed).FetchAdd(initialClientBytes.Len())
+	}
+
+	// Bidirectional bounded relay using 2 concurrent coroutines; closing both ends on first EOF/error/cap.
+	let c2uClient = clientConn
+	let c2uUp = upConn
+	let maxFrame = limits.maxFrameBytes
+	let t1 = spawn {
+		var rConn = c2uClient
+		var wConn = c2uUp
+		let buf = List[U8].WithCapacity(chunkSz)
+		for !(*doneFlag).Load() {
+			buf.Clear()
+			match rConn.Read(buf, chunkSz) {
+				.Ok(n) => {
+					if n == 0 {
+						break
+					}
+					if ValidateWsFrameHeader(buf.AsSlice(), maxFrame).IsErr() {
+						break
+					}
+					let prev = (*totalRelayed).FetchAdd(n)
+					if n > maxRelay - prev {
+						break
+					}
+					if !WriteAllTcp(var wConn, buf.AsSlice()) {
+						break
+					}
+				}
+				.Err(_) => break
+			}
+		}
+		(*doneFlag).Store(true)
+		wConn.Close()
+		rConn.Close()
+		true
+	}
+
+	let u2cUp = upConn
+	let u2cClient = clientConn
+	let t2 = spawn {
+		var rConn = u2cUp
+		var wConn = u2cClient
+		let buf = List[U8].WithCapacity(chunkSz)
+		for !(*doneFlag).Load() {
+			buf.Clear()
+			match rConn.Read(buf, chunkSz) {
+				.Ok(n) => {
+					if n == 0 {
+						break
+					}
+					if ValidateWsFrameHeader(buf.AsSlice(), maxFrame).IsErr() {
+						break
+					}
+					let prev = (*totalRelayed).FetchAdd(n)
+					if n > maxRelay - prev {
+						break
+					}
+					if !WriteAllTcp(var wConn, buf.AsSlice()) {
+						break
+					}
+				}
+				.Err(_) => break
+			}
+		}
+		(*doneFlag).Store(true)
+		wConn.Close()
+		rConn.Close()
+		true
+	}
+
+	_ = t1.Join()
+	_ = t2.Join()
+	pool.FinishNodeTarget(addrStr, true)
+	.Ok(101)
+}
+
+/// Proxies a validated WebSocket Upgrade request terminated over TLS 1.3 (`tls.TlsStream`)
+/// to a plaintext upstream TCP node with bounded relay and idle timeouts.
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub fun ProxyWebSocketOverTls(
+	var clientTls: tls.TlsStream,
+	initialClientBytes: Slice[U8],
+	pool: UpstreamPool,
+	req: EdgeRequest,
+	limits: WebSocketProxyLimits,
+	traceparent: String,
+) -> I64 ! EdgeError {
+	try ValidateWebSocketUpgrade(req)
+	let picked = match pool.PickNodeTarget() {
+		.Some(p) => p
+		.None => return .Err(EdgeError.New(.UpstreamError, "no healthy upstream targets for WebSocket"))
+	}
+	try ValidateUpstreamHost(picked.0, pool.AllowLoopback())
+	let addrStr = picked.1
+	let addr = match net.SocketAddr.Parse(addrStr) {
+		.Some(a) => a
+		.None => {
+			pool.FinishNodeTarget(addrStr, false)
+			return .Err(EdgeError.New(.UpstreamError, "invalid WebSocket upstream addr"))
+		}
+	}
+	var upConn = match net.TcpStream.Connect(addr) {
+		.Ok(s) => s
+		.Err(e) => {
+			pool.FinishNodeTarget(addrStr, false)
+			return .Err(EdgeError.New(.UpstreamError, "WebSocket upstream connect failed: " + e.ToString()))
+		}
+	}
+	defer upConn.Close()
+	let idleDur = time.Duration.FromMillis(if limits.idleTimeoutMs > 0 {
+		limits.idleTimeoutMs
+	} else {
+		15000
+	})
+	upConn.SetReadTimeout(idleDur)
+	upConn.SetWriteTimeout(idleDur)
+	clientTls.SetReadTimeout(idleDur)
+	clientTls.SetWriteTimeout(idleDur)
+
+	let upReqWire = BuildWebSocketUpstreamRequest(req, addrStr, traceparent, "https")
+	if !WriteAllTcp(var upConn, upReqWire.AsSlice()) {
+		pool.FinishNodeTarget(addrStr, false)
+		return .Err(EdgeError.New(.UpstreamError, "failed writing WebSocket upgrade request to upstream"))
+	}
+	let hs = match ReadWsUpstreamHandshake(var upConn, 32768) {
+		.Ok(h) => h
+		.Err(e) => {
+			pool.FinishNodeTarget(addrStr, false)
+			return .Err(e)
+		}
+	}
+	match clientTls.WriteAll(hs.headerWire) {
+		.Ok(_) => {}
+		.Err(_) => {
+			pool.FinishNodeTarget(addrStr, false)
+			return .Err(EdgeError.New(.Io, "failed writing WebSocket response over TLS"))
+		}
+	}
+	if hs.status != 101 {
+		pool.FinishNodeTarget(addrStr, hs.status < 500)
+		return .Ok(hs.status)
+	}
+
+	let maxRelay = if limits.maxRelayBytes > 0 {
+		limits.maxRelayBytes
+	} else {
+		16_777_216
+	}
+	var relayed: I64 = 0
+	if hs.leftover.Len() > 0 {
+		try ValidateWsFrameHeader(hs.leftover.AsSlice(), limits.maxFrameBytes)
+		_ = clientTls.WriteAll(hs.leftover)
+		relayed += hs.leftover.Len()
+	}
+	if initialClientBytes.Len() > 0 {
+		try ValidateWsFrameHeader(initialClientBytes, limits.maxFrameBytes)
+		_ = WriteAllTcp(var upConn, initialClientBytes)
+		relayed += initialClientBytes.Len()
+	}
+	// Half-duplex alternating bounded poll over TLS stream (safe because TlsStream cipher state is single-owner).
+	let shortDur = time.Duration.FromMillis(50)
+	clientTls.SetReadTimeout(shortDur)
+	upConn.SetReadTimeout(shortDur)
+	let upBuf = List[U8].WithCapacity(4096)
+	var idleTicks: I64 = 0
+	let maxIdleTicks = if limits.idleTimeoutMs > 0 {
+		limits.idleTimeoutMs / 50
+	} else {
+		300
+	}
+	for relayed < maxRelay && idleTicks < maxIdleTicks {
+		var progressed = false
+		match clientTls.Read(4096) {
+			.Ok(chunk) => {
+				if chunk.Len() == 0 {
+					break
+				}
+				if ValidateWsFrameHeader(chunk.AsSlice(), limits.maxFrameBytes).IsErr() {
+					break
+				}
+				if !WriteAllTcp(var upConn, chunk.AsSlice()) {
+					break
+				}
+				relayed += chunk.Len()
+				progressed = true
+			}
+			.Err(e) => {
+				if !e.Contains("TimedOut") && !e.Contains("timed out") && !e.Contains("WouldBlock") {
+					break
+				}
+			}
+		}
+		upBuf.Clear()
+		match upConn.Read(upBuf, 4096) {
+			.Ok(n) => {
+				if n == 0 {
+					break
+				}
+				if ValidateWsFrameHeader(upBuf.AsSlice(), limits.maxFrameBytes).IsErr() {
+					break
+				}
+				match clientTls.WriteAll(upBuf) {
+					.Ok(_) => {}
+					.Err(_) => break
+				}
+				relayed += n
+				progressed = true
+			}
+			.Err(e) => {
+				let es = e.ToString()
+				if !es.Contains("TimedOut") && !es.Contains("timed out") && !es.Contains("WouldBlock") {
+					break
+				}
+			}
+		}
+		if progressed {
+			idleTicks = 0
+		} else {
+			idleTicks += 1
+		}
+	}
+	pool.FinishNodeTarget(addrStr, true)
+	.Ok(101)
+}

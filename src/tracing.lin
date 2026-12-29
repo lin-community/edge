@@ -1,0 +1,162 @@
+//! OpenTelemetry distributed tracing integration powered by `lin-community/otel`.
+//!
+//! Parses/propagates W3C `traceparent`/`tracestate`, starts bounded low-cardinality Server spans
+//! with request/cache/upstream-retry attributes, and NEVER attaches sensitive headers or raw
+//! query strings.
+
+import core.atomic
+import otel
+import std.strings
+
+/// Bounded set of allowed HTTP method tokens for low-cardinality span names/attributes.
+fun SafeMethodLabel(method: String) -> String {
+	if method == "GET" || method == "HEAD" || method == "POST" || method == "PUT" ||
+			method == "PATCH" || method == "DELETE" || method == "OPTIONS" {
+		return method
+	}
+	"OTHER"
+}
+
+/// Normalizes a matched route label to a bounded low-cardinality string (never includes query).
+pub fun NormalizeRouteLabel(routeLabel: String) -> String {
+	if routeLabel.Len() == 0 {
+		return "/*"
+	}
+	let clean = match routeLabel.IndexOf("?") {
+		.Some(q) => routeLabel.Slice(0, q)
+		.None => routeLabel
+	}
+	if clean.Len() > 64 {
+		return clean.Slice(0, 64)
+	}
+	clean
+}
+
+/// Active per-request OpenTelemetry trace handle created by `EdgeTracer.StartRequestSpan`.
+pub struct RequestTrace {
+	pub span: otel.Span
+	pub outboundTraceparent: String
+	pub outboundTracestate: String
+	pub inheritedParent: Bool
+}
+
+/// Maximum completed spans retained in the default in-memory exporter before rolling over
+/// (prevents unbounded RSS growth under sustained high-QPS production traffic).
+pub const DEFAULT_MAX_RETAINED_SPANS: I64 = 1024
+
+/// Thread-safe OpenTelemetry tracer wrapper embedded in `EdgeEngine`.
+pub struct EdgeTracer {
+	pub provider: otel.TracerProvider
+	pub tracer: otel.Tracer
+	pub memoryExporter: otel.MemorySpanExporter
+	retainedCounter: ^atomic.I64
+}
+
+def EdgeTracer {
+	/// Creates an `EdgeTracer` backed by `otel.TracerProvider` + bounded `otel.MemorySpanExporter`.
+	pub fun New(serviceName: String) -> EdgeTracer {
+		let name = if serviceName.Len() > 0 {
+			serviceName
+		} else {
+			"lin-edge"
+		}
+		let mem = otel.MemorySpanExporter.New()
+		let res = otel.Resource.New(name).WithServiceVersion("0.2.0")
+		let provider = otel.TracerProvider.New(res).WithMemoryExporter(mem)
+		let tracer = provider.TracerWithVersion("lin-edge", "0.2.0")
+		EdgeTracer{
+			provider: provider
+			tracer: tracer
+			memoryExporter: mem
+			retainedCounter: box atomic.I64.New(0)
+		}
+	}
+
+	/// Extracts optional remote W3C `traceparent`/`tracestate` from `req.headers`, starts a
+	/// Server span with bounded low-cardinality attributes, and returns the outbound W3C headers.
+	pub fun StartRequestSpan(self, req: EdgeRequest, routeLabel: String, protocol: String) -> RequestTrace {
+		let parentCtx = otel.ExtractHeaders(req.headers)
+		let inherited = parentCtx.IsValid()
+		let safeMethod = SafeMethodLabel(req.method)
+		let safeRoute = NormalizeRouteLabel(routeLabel)
+		let safeProto = if protocol.Len() > 0 && protocol.Len() <= 16 {
+			protocol
+		} else {
+			"http/1.1"
+		}
+		let attrs: List[otel.Attribute] = [
+			otel.Attribute.Str("http.request.method", safeMethod),
+			otel.Attribute.Str("http.route", safeRoute),
+			otel.Attribute.Str("lin_edge.protocol", safeProto),
+		]
+		let opts = otel.SpanOptions.Default().WithKind(.Server).WithAttributes(attrs)
+		let spanName = safeMethod + " " + safeRoute
+		let span = if inherited {
+			self.tracer.StartSpanFromContextWithOptions(spanName, parentCtx, opts)
+		} else {
+			self.tracer.StartSpanWithOptions(spanName, opts)
+		}
+		let ctx = span.Context()
+		let tp = if ctx.IsValid() {
+			otel.FormatTraceparent(ctx)
+		} else {
+			""
+		}
+		let ts = if !ctx.traceState.IsEmpty() {
+			ctx.traceState.Format()
+		} else {
+			""
+		}
+		RequestTrace{
+			span: span
+			outboundTraceparent: tp
+			outboundTracestate: ts
+			inheritedParent: inherited
+		}
+	}
+
+	/// Records low-cardinality response, cache status, upstream pool, and retry count then ends the span.
+	pub fun FinishRequestSpan(
+		self,
+		trace: RequestTrace,
+		status: I64,
+		cacheStatus: String,
+		upstreamPool: String,
+		retries: I64,
+	) {
+		let boundedCache = if cacheStatus == "HIT" || cacheStatus == "MISS" || cacheStatus == "BYPASS" {
+			cacheStatus
+		} else {
+			"NONE"
+		}
+		let safeRetries = if retries < 0 { 0 } else { retries }
+		let attrs: List[otel.Attribute] = [
+			otel.Attribute.Int("http.response.status_code", status),
+			otel.Attribute.Str("lin_edge.cache.status", boundedCache),
+			otel.Attribute.Int("lin_edge.upstream.retries", safeRetries),
+		]
+		if upstreamPool.Len() > 0 && upstreamPool.Len() <= 64 {
+			attrs.Push(otel.Attribute.Str("lin_edge.upstream.pool", upstreamPool))
+		}
+		trace.span.SetAttributes(attrs)
+		if status >= 500 {
+			trace.span.SetStatus(.Error("HTTP " + status.ToString()))
+		} else {
+			trace.span.SetStatus(.Ok)
+		}
+		if ((*self.retainedCounter).FetchAdd(1) + 1) % DEFAULT_MAX_RETAINED_SPANS == 0 {
+			self.memoryExporter.Reset()
+		}
+		trace.span.End()
+	}
+
+	/// Returns a snapshot of all completed spans recorded in memory.
+	pub fun CompletedSpans(self) -> List[otel.SpanData] {
+		self.memoryExporter.Spans()
+	}
+
+	/// Clears the in-memory completed span buffer.
+	pub fun ResetSpans(self) {
+		self.memoryExporter.Reset()
+	}
+}

@@ -1,0 +1,425 @@
+//! HTTP/2 & gRPC proxy core (`application/grpc`, `h2c`/ALPN `h2` routing, strict 5-byte
+//! Length-Prefixed gRPC frame validation, and `grpc-status`/`grpc-message` trailer passthrough).
+
+import bytes
+import std.net
+import std.strings
+import std.time
+
+/// Default hard cap on a single 5-byte length-prefixed gRPC frame payload (4 MiB).
+pub const DEFAULT_MAX_GRPC_FRAME_BYTES: I64 = 4_194_304
+
+/// Decoded 5-byte length-prefixed gRPC message frame (`Compressed-Flag (1B) || Message-Length (4B) || Message`).
+pub struct GrpcFrame {
+	pub compressed: Bool
+	pub payload: List[U8]
+}
+
+/// Returns `true` if `req` carries a gRPC content type (`application/grpc` or `application/grpc+*`).
+pub fun IsGrpcRequest(req: EdgeRequest) -> Bool {
+	let ct = req.Header("content-type").ToAsciiLower().Trim()
+	ct == "application/grpc" || ct.StartsWith("application/grpc+") || ct.StartsWith("application/grpc;")
+}
+
+/// Returns `true` if `req` advertises HTTP/2 cleartext upgrade (`Upgrade: h2c`).
+pub fun IsH2cUpgradeRequest(req: EdgeRequest) -> Bool {
+	let up = req.Header("upgrade").ToAsciiLower().Trim()
+	up == "h2c"
+}
+
+/// Encodes one gRPC Length-Prefixed-Message (`1B flag + 4B BE length + payload`),
+/// enforcing `maxFrameBytes` fail-closed.
+pub fun EncodeGrpcFrame(compressed: Bool, payload: Slice[U8], maxFrameBytes: I64) -> List[U8] ! EdgeError {
+	if maxFrameBytes <= 0 {
+		return .Err(EdgeError.New(.ConfigError, "maxFrameBytes must be positive"))
+	}
+	let n = payload.Len()
+	if n > maxFrameBytes {
+		return .Err(EdgeError.New(.PayloadTooLarge, "gRPC frame exceeds maxFrameBytes"))
+	}
+	let out = List[U8].WithCapacity(5 + n)
+	out.Push(if compressed { 1u8 } else { 0u8 })
+	out.Push(((n >> 24) & 0xFF) as U8)
+	out.Push(((n >> 16) & 0xFF) as U8)
+	out.Push(((n >> 8) & 0xFF) as U8)
+	out.Push((n & 0xFF) as U8)
+	if n > 0 {
+		out.AppendSlice(payload)
+	}
+	.Ok(out)
+}
+
+/// Strictly decodes and validates zero or more concatenated 5-byte Length-Prefixed gRPC frames
+/// from `raw`, rejecting invalid compression flags (`> 1`), truncated headers/bodies, and frames
+/// exceeding `maxFrameBytes` (overflow-safe subtraction bounds).
+pub fun DecodeGrpcFrames(raw: Slice[U8], maxFrameBytes: I64) -> List[GrpcFrame] ! EdgeError {
+	if maxFrameBytes <= 0 {
+		return .Err(EdgeError.New(.ConfigError, "maxFrameBytes must be positive"))
+	}
+	let out: List[GrpcFrame] = []
+	let total = raw.Len()
+	var pos: I64 = 0
+	for pos < total {
+		if total - pos < 5 {
+			return .Err(EdgeError.New(.BadRequest, "truncated gRPC 5-byte frame header"))
+		}
+		let flag = raw[pos]
+		if flag != 0u8 && flag != 1u8 {
+			return .Err(EdgeError.New(.BadRequest, "invalid gRPC frame compression flag"))
+		}
+		let frameLen = ((raw[pos + 1] as I64) << 24) | ((raw[pos + 2] as I64) << 16) |
+			((raw[pos + 3] as I64) << 8) | (raw[pos + 4] as I64)
+		pos += 5
+		if frameLen < 0 || frameLen > maxFrameBytes {
+			return .Err(EdgeError.New(.PayloadTooLarge, "gRPC frame length exceeds maxFrameBytes"))
+		}
+		if total - pos < frameLen {
+			return .Err(EdgeError.New(.BadRequest, "truncated gRPC frame payload"))
+		}
+		let payload = List[U8].WithCapacity(frameLen)
+		if frameLen > 0 {
+			payload.AppendSlice(raw[pos..pos + frameLen])
+		}
+		out.Push(GrpcFrame{ compressed: flag == 1u8; payload: payload })
+		pos += frameLen
+	}
+	.Ok(out)
+}
+
+/// Encodes an outbound gRPC HTTP request preserving `content-type: application/grpc*`,
+/// `te: trailers`, `grpc-*` metadata, and W3C `traceparent` while stripping forbidden hop-by-hop headers.
+pub fun BuildGrpcUpstreamRequestBytes(
+	req: EdgeRequest,
+	upstreamHostPort: String,
+	traceparent: String,
+	forwardedProto: String,
+) -> List[U8] {
+	let sb = StringBuilder.WithCapacity(320)
+	sb.Append(req.method)
+	sb.Append(" ")
+	sb.Append(req.target)
+	sb.Append(" HTTP/1.1\r\n")
+	sb.Append("Host: ")
+	sb.Append(upstreamHostPort)
+	sb.Append("\r\n")
+	sb.Append("Connection: close\r\n")
+	sb.Append("TE: trailers\r\n")
+
+	var xff = req.clientIp
+	for k in req.headers.Keys() {
+		if k == "host" || k == "content-length" || IsHopByHopHeader(k) ||
+				(traceparent.Len() > 0 && k == "traceparent") {
+			continue
+		}
+		let v = req.headers.GetOr(k, "")
+		if k == "x-forwarded-for" {
+			if v.Len() > 0 {
+				xff = v + ", " + req.clientIp
+			}
+			continue
+		}
+		sb.Append(k)
+		sb.Append(": ")
+		sb.Append(v)
+		sb.Append("\r\n")
+	}
+	if traceparent.Len() > 0 && !ContainsCtlOrCrLf(traceparent.Bytes()) {
+		sb.Append("traceparent: ")
+		sb.Append(traceparent)
+		sb.Append("\r\n")
+	}
+	let proto = if forwardedProto.Len() > 0 {
+		forwardedProto
+	} else {
+		"http"
+	}
+	sb.Append("X-Forwarded-For: ")
+	sb.Append(xff)
+	sb.Append("\r\nX-Forwarded-Proto: ")
+	sb.Append(proto)
+	sb.Append("\r\nVia: 2.0 lin-edge\r\n")
+	sb.Append("Content-Length: ")
+	sb.Append(req.body.Len().ToString())
+	sb.Append("\r\n\r\n")
+
+	let head = sb.Build()
+	let out = List[U8].WithCapacity(head.Len() + req.body.Len())
+	out.AppendSlice(head.Bytes())
+	if req.body.Len() > 0 {
+		out.AppendSlice(req.body.AsSlice())
+	}
+	out
+}
+
+struct ChunkedWithTrailers {
+	body: List[U8]
+	trailers: Map[String, String]
+}
+
+/// Decodes an RFC 9112 chunked body AND captures trailing headers (such as `grpc-status` and `grpc-message`).
+fun DecodeChunkedWithTrailers(raw: Slice[U8], maxResponseBytes: I64) -> ChunkedWithTrailers ! EdgeError {
+	let out = List[U8].WithCapacity(256)
+	let trailers: Map[String, String] = [:]
+	let total = raw.Len()
+	var cur: I64 = 0
+	var chunks: I64 = 0
+	for true {
+		let szEnd = FindCrlfFrom(raw, cur)
+		if szEnd < 0 {
+			return .Err(EdgeError.New(.UpstreamError, "truncated gRPC upstream chunk size line"))
+		}
+		let szLine = String.FromBytes(raw[cur..szEnd]).Trim()
+		let szTok = match szLine.IndexOf(";") {
+			.Some(semi) => szLine.Slice(0, semi).Trim()
+			.None => szLine
+		}
+		let chunkSz = match ParseHexI64(szTok) {
+			.Some(n) => n
+			.None => return .Err(EdgeError.New(.UpstreamError, "invalid gRPC upstream chunk size"))
+		}
+		cur = szEnd + 2
+		if chunkSz == 0 {
+			// Parse zero or more RFC 9112 trailer header lines until blank CRLF line.
+			var tCount: I64 = 0
+			for cur < total {
+				let tEnd = FindCrlfFrom(raw, cur)
+				if tEnd < 0 {
+					return .Err(EdgeError.New(.UpstreamError, "unterminated gRPC chunked trailers"))
+				}
+				if tEnd == cur {
+					return .Ok(ChunkedWithTrailers{ body: out; trailers: trailers })
+				}
+				tCount += 1
+				if tCount > MAX_HEADERS {
+					return .Err(EdgeError.New(.UpstreamError, "too many gRPC trailers"))
+				}
+				let lineSlice = raw[cur..tEnd]
+				if ContainsCtlOrCrLf(lineSlice) {
+					return .Err(EdgeError.New(.SmugglingBlocked, "control char in gRPC trailer"))
+				}
+				let line = String.FromBytes(lineSlice)
+				if let .Some(col) = line.IndexOf(":") {
+					let tName = line.Slice(0, col).Trim().ToAsciiLower()
+					let tVal = line.Slice(col + 1, line.Len()).Trim()
+					if tName.Len() > 0 && !IsHopByHopHeader(tName) && tName != "content-length" {
+						trailers.Set(tName, tVal)
+					}
+				}
+				cur = tEnd + 2
+			}
+			return .Err(EdgeError.New(.UpstreamError, "missing final CRLF after gRPC trailers"))
+		}
+		chunks += 1
+		if chunks > 16384 {
+			return .Err(EdgeError.New(.UpstreamError, "gRPC chunked response exceeded chunk limit"))
+		}
+		if maxResponseBytes - out.Len() < chunkSz {
+			return .Err(EdgeError.New(.PayloadTooLarge, "gRPC chunked response exceeds maxResponseBytes"))
+		}
+		if total - cur < chunkSz + 2 {
+			return .Err(EdgeError.New(.UpstreamError, "truncated gRPC upstream chunk payload"))
+		}
+		out.AppendSlice(raw[cur..cur + chunkSz])
+		if raw[cur + chunkSz] != b'\r' || raw[cur + chunkSz + 1] != b'\n' {
+			return .Err(EdgeError.New(.UpstreamError, "missing CRLF after gRPC chunk payload"))
+		}
+		cur += chunkSz + 2
+	}
+	.Ok(ChunkedWithTrailers{ body: out; trailers: trailers })
+}
+
+/// Parses a gRPC upstream HTTP response (supporting both `Content-Length` and chunked-with-trailers),
+/// strictly validates every 5-byte Length-Prefixed gRPC frame against `maxFrameBytes`, and forwards
+/// `grpc-status`, `grpc-message`, and custom trailers onto the returned `EdgeResponse`.
+pub fun ParseGrpcUpstreamResponse(
+	raw: Slice[U8],
+	maxFrameBytes: I64,
+	maxResponseBytes: I64,
+) -> EdgeResponse ! EdgeError {
+	let hdrEnd = bytes.FindBytesSlice(raw, "\r\n\r\n".Bytes())
+	if hdrEnd < 0 {
+		return .Err(EdgeError.New(.UpstreamError, "incomplete gRPC upstream response"))
+	}
+	let lineEnd = FindCrlfFrom(raw, 0)
+	if lineEnd <= 0 {
+		return .Err(EdgeError.New(.UpstreamError, "malformed gRPC upstream status line"))
+	}
+	let statusLine = String.FromBytes(raw[0..lineEnd])
+	let sp1 = match statusLine.IndexOf(" ") {
+		.Some(i) => i
+		.None => return .Err(EdgeError.New(.UpstreamError, "malformed gRPC upstream status line"))
+	}
+	let rest = statusLine.Slice(sp1 + 1, statusLine.Len())
+	let codeStr = match rest.IndexOf(" ") {
+		.Some(i) => rest.Slice(0, i)
+		.None => rest
+	}
+	let status = match ParseStrictDecimalI64(codeStr) {
+		.Some(c) => c
+		.None => return .Err(EdgeError.New(.UpstreamError, "invalid gRPC upstream status code"))
+	}
+
+	let headers: Map[String, String] = [:]
+	var isChunked = false
+	var seenTe = false
+	var seenCl = false
+	var pos = lineEnd + 2
+	for pos < hdrEnd {
+		let nextEnd = FindCrlfFrom(raw, pos)
+		if nextEnd < 0 || nextEnd > hdrEnd {
+			break
+		}
+		if ContainsCtlOrCrLf(raw[pos..nextEnd]) {
+			return .Err(EdgeError.New(.SmugglingBlocked, "control char in gRPC upstream response header"))
+		}
+		let line = String.FromBytes(raw[pos..nextEnd])
+		if let .Some(col) = line.IndexOf(":") {
+			let name = line.Slice(0, col).Trim()
+			let lower = name.ToAsciiLower()
+			let val = line.Slice(col + 1, line.Len()).Trim()
+			if lower == "transfer-encoding" {
+				if seenCl {
+					return .Err(EdgeError.New(.UpstreamError, "ambiguous gRPC CL+TE upstream response"))
+				}
+				if seenTe || val.ToAsciiLower() != "chunked" {
+					return .Err(EdgeError.New(.UpstreamError, "unsupported gRPC upstream Transfer-Encoding"))
+				}
+				seenTe = true
+				isChunked = true
+			} else if lower == "content-length" {
+				if seenTe {
+					return .Err(EdgeError.New(.UpstreamError, "ambiguous gRPC TE+CL upstream response"))
+				}
+				seenCl = true
+			}
+			if !IsHopByHopHeader(lower) && lower != "content-length" {
+				headers.Set(lower, val)
+			}
+		}
+		pos = nextEnd + 2
+	}
+
+	let bodySlice = raw[hdrEnd + 4..raw.Len()]
+	var body: List[U8] = []
+	if isChunked {
+		let dec = try DecodeChunkedWithTrailers(bodySlice, maxResponseBytes)
+		body = dec.body
+		for tk in dec.trailers.Keys() {
+			headers.Set(tk, dec.trailers.GetOr(tk, ""))
+		}
+	} else {
+		if bodySlice.Len() > maxResponseBytes {
+			return .Err(EdgeError.New(.PayloadTooLarge, "gRPC upstream response exceeds maxResponseBytes"))
+		}
+		body = List[U8].WithCapacity(bodySlice.Len())
+		if bodySlice.Len() > 0 {
+			body.AppendSlice(bodySlice)
+		}
+	}
+
+	// Strictly validate all 5-byte Length-Prefixed gRPC frames in non-empty response body (fail-closed).
+	if body.Len() > 0 {
+		_ = try DecodeGrpcFrames(body.AsSlice(), maxFrameBytes)
+	}
+	if !headers.Has("content-type") {
+		headers.Set("content-type", "application/grpc")
+	}
+	if !headers.Has("grpc-status") && status == 200 {
+		headers.Set("grpc-status", "0")
+	}
+
+	.Ok(EdgeResponse{
+		status: status
+		reason: HttpReasonPhrase(status)
+		headers: headers
+		body: body
+	})
+}
+
+/// Validates outbound gRPC request frames and proxies over TCP to an upstream pool node,
+/// preserving `grpc-status`/`grpc-message` trailers and injecting W3C `traceparent`.
+@When(BuildTarget.HAS_NET)
+pub fun ForwardGrpcToUpstreamPool(
+	pool: UpstreamPool,
+	req: EdgeRequest,
+	maxFrameBytes: I64,
+	maxResponseBytes: I64,
+	traceparent: String,
+	forwardedProto: String,
+) -> EdgeResponse ! EdgeError {
+	// Fail-closed validation of inbound gRPC 5-byte framing before hitting upstream.
+	if req.body.Len() > 0 {
+		_ = try DecodeGrpcFrames(req.body.AsSlice(), maxFrameBytes)
+	}
+	let picked = match pool.PickNodeTarget() {
+		.Some(p) => p
+		.None => return .Err(EdgeError.New(.UpstreamError, "no healthy upstream targets for gRPC"))
+	}
+	try ValidateUpstreamHost(picked.0, pool.AllowLoopback())
+	let addrStr = picked.1
+	let addr = match net.SocketAddr.Parse(addrStr) {
+		.Some(a) => a
+		.None => {
+			pool.FinishNodeTarget(addrStr, false)
+			return .Err(EdgeError.New(.UpstreamError, "invalid gRPC upstream addr: " + addrStr))
+		}
+	}
+	var conn = match net.TcpStream.Connect(addr) {
+		.Ok(s) => s
+		.Err(e) => {
+			pool.FinishNodeTarget(addrStr, false)
+			return .Err(EdgeError.New(.UpstreamError, "gRPC upstream connect failed: " + e.ToString()))
+		}
+	}
+	defer conn.Close()
+	conn.SetReadTimeout(time.Duration.FromMillis(10000))
+	conn.SetWriteTimeout(time.Duration.FromMillis(10000))
+
+	let wireReq = BuildGrpcUpstreamRequestBytes(req, addrStr, traceparent, forwardedProto)
+	let sl = wireReq.AsSlice()
+	var written: I64 = 0
+	for written < sl.Len() {
+		match conn.Write(sl[written..sl.Len()]) {
+			.Ok(n) => {
+				if n <= 0 {
+					pool.FinishNodeTarget(addrStr, false)
+					return .Err(EdgeError.New(.UpstreamError, "short write to gRPC upstream"))
+				}
+				written += n
+			}
+			.Err(e) => {
+				pool.FinishNodeTarget(addrStr, false)
+				return .Err(EdgeError.New(.UpstreamError, "gRPC upstream write failed: " + e.ToString()))
+			}
+		}
+	}
+
+	let respBuf = List[U8].WithCapacity(4096)
+	let maxWire = maxResponseBytes + 65536
+	for true {
+		let rem = maxWire - respBuf.Len()
+		if rem <= 0 {
+			pool.FinishNodeTarget(addrStr, false)
+			return .Err(EdgeError.New(.PayloadTooLarge, "gRPC upstream response exceeds wire budget"))
+		}
+		let chunk = if rem > 16384 { 16384 } else { rem }
+		match conn.Read(respBuf, chunk) {
+			.Ok(n) => {
+				if n == 0 {
+					break
+				}
+			}
+			.Err(_) => break
+		}
+	}
+	match ParseGrpcUpstreamResponse(respBuf.AsSlice(), maxFrameBytes, maxResponseBytes) {
+		.Ok(resp) => {
+			pool.FinishNodeTarget(addrStr, resp.status < 500)
+			.Ok(resp)
+		}
+		.Err(e) => {
+			pool.FinishNodeTarget(addrStr, false)
+			.Err(e)
+		}
+	}
+}

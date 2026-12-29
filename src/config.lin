@@ -60,6 +60,11 @@ pub struct EdgeConfig {
 	pub rateLimitMaxKeys: I64 = 4096
 	pub breakerFailureThreshold: I64 = 5
 	pub breakerOpenDurationMs: I64 = 15000
+	pub streamThresholdBytes: I64 = DEFAULT_STREAM_THRESHOLD_BYTES
+	pub maxGrpcFrameBytes: I64 = DEFAULT_MAX_GRPC_FRAME_BYTES
+	pub wsIdleTimeoutMs: I64 = 15000
+	pub wsMaxRelayBytes: I64 = 16_777_216
+	pub serviceName: String = "lin-edge"
 	pub upstreams: List[UpstreamPoolConfig] = []
 	pub routes: List[RouteRule] = []
 }

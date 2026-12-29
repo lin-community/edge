@@ -1,7 +1,11 @@
 //! Caddy-grade automatic ACME HTTP-01 challenge responder and zero-downtime SNI certificate
 //! hot-swap manager supporting both TLS 1.3 and GM/T 0024 dual-certificate TLCP profiles.
 
+import std.crypto
+import std.encoding
 import std.strings
+import tlcp
+import tls
 
 /// Validates an ACME HTTP-01 token strictly against `[A-Za-z0-9_-]{1,128}`.
 pub fun IsValidAcmeToken(token: String) -> Bool {
@@ -136,9 +140,13 @@ pub struct CertBundle {
 struct CertManagerState {
 	certs: Map[String, CertBundle]
 	epoch: I64
+	activeTls13: ?tls.TlsServerConfig
+	activeTlcp: ?tlcp.TlcpServerConfig
 }
 
-/// Thread-safe zero-downtime SNI certificate manager with atomic hot-swap & epoch versioning.
+/// Thread-safe zero-downtime SNI certificate manager with atomic hot-swap & epoch versioning,
+/// backing both real `tls.TlsServerConfig` (TLS 1.3 + optional mTLS) and `tlcp.TlcpServerConfig`
+/// (GM/T 0024 dual-certificate TLCP 1.1) listeners.
 pub struct CertManager {
 	state: ^CertManagerState
 	lock: EdgeLock
@@ -147,7 +155,12 @@ pub struct CertManager {
 def CertManager {
 	pub fun New() -> CertManager {
 		CertManager{
-			state: box CertManagerState{ certs: [:]; epoch: 0 }
+			state: box CertManagerState{
+				certs: [:]
+				epoch: 0
+				activeTls13: .None
+				activeTlcp: .None
+			}
 			lock: EdgeLock.New()
 		}
 	}
@@ -183,6 +196,125 @@ def CertManager {
 		}
 		(*st).certs.Set(d, bundle)
 		.Ok(bundle)
+	}
+
+	/// Validates and atomically installs/hot-swaps a real TLS 1.3 `tls.TlsServerConfig` from PEM
+	/// strings (fail-closed on invalid cert/key PEM or `requireClientAuth == true` without valid
+	/// `clientRootCaPem`).
+	pub fun InstallTls13Pem(
+		self,
+		domain: String,
+		certPem: String,
+		keyPem: String,
+		requireClientAuth: Bool,
+		clientRootCaPem: String,
+		alpnProtocols: List[String],
+	) -> CertBundle ! EdgeError {
+		if certPem.Len() == 0 || keyPem.Len() == 0 {
+			return .Err(EdgeError.New(.ConfigError, "TLS 1.3 certPem and keyPem must both be provided"))
+		}
+		var srvCfg = match tls.TlsServerConfig.FromEd25519Pem(certPem, keyPem) {
+			.Ok(c) => c
+			.Err(e) => return .Err(EdgeError.New(.ConfigError, "invalid TLS 1.3 PEM credentials: " + e))
+		}
+		srvCfg.requireClientAuth = requireClientAuth
+		srvCfg.clientRootCaPem = clientRootCaPem
+		if alpnProtocols.Len() > 0 {
+			srvCfg.alpnProtocols = alpnProtocols
+		} else {
+			srvCfg.alpnProtocols = ["http/1.1"]
+		}
+		self.InstallTls13Config(domain, srvCfg)
+	}
+
+	/// Validates and atomically installs/hot-swaps a real `tls.TlsServerConfig` snapshot.
+	pub fun InstallTls13Config(self, domain: String, srvCfg: tls.TlsServerConfig) -> CertBundle ! EdgeError {
+		let d = domain.Trim().ToAsciiLower()
+		if d.Len() == 0 || d.Len() > 253 {
+			return .Err(EdgeError.New(.ConfigError, "invalid TLS 1.3 domain"))
+		}
+		if srvCfg.certChainDer.Len() == 0 || srvCfg.ed25519Seed.Len() != 32 {
+			return .Err(EdgeError.New(.ConfigError, "TLS 1.3 config missing cert chain or 32-byte Ed25519 seed"))
+		}
+		let leaf = match tls.ParseX509Der(srvCfg.certChainDer[0]) {
+			.Ok(c) => c
+			.Err(e) => return .Err(EdgeError.New(.ConfigError, "invalid TLS 1.3 leaf X.509 DER: " + e))
+		}
+		if srvCfg.requireClientAuth {
+			if srvCfg.clientRootCaPem.Len() == 0 {
+				return .Err(EdgeError.New(.ConfigError, "TLS 1.3 requireClientAuth requires non-empty clientRootCaPem"))
+			}
+			let cas = match tls.ParseX509PemBundle(srvCfg.clientRootCaPem) {
+				.Ok(cs) => cs
+				.Err(e) => return .Err(EdgeError.New(.ConfigError, "invalid clientRootCaPem: " + e))
+			}
+			if cas.Len() == 0 {
+				return .Err(EdgeError.New(.ConfigError, "clientRootCaPem contains no certificates"))
+			}
+		}
+		let digest = crypto.Sha256(leaf.rawDer.AsSlice())
+		let fp = "sha256:" + encoding.HexEncode(digest.AsSlice())
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		(*st).epoch += 1
+		let bundle = CertBundle{
+			domain: d
+			profile: .Tls13
+			certFingerprint: fp
+			encCertFingerprint: ""
+			epoch: (*st).epoch
+			notAfterUnix: leaf.notAfterUnix
+		}
+		(*st).certs.Set(d, bundle)
+		(*st).activeTls13 = .Some(srvCfg)
+		.Ok(bundle)
+	}
+
+	/// Returns the active TLS 1.3 server configuration snapshot for newly accepted connections.
+	pub fun ActiveTls13Config(self) -> ?tls.TlsServerConfig {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).activeTls13
+	}
+
+	/// Validates and atomically installs/hot-swaps a real GM/T 0024 dual-certificate `tlcp.TlcpServerConfig`.
+	pub fun InstallTlcpConfig(self, domain: String, srvCfg: tlcp.TlcpServerConfig) -> CertBundle ! EdgeError {
+		let d = domain.Trim().ToAsciiLower()
+		if d.Len() == 0 || d.Len() > 253 {
+			return .Err(EdgeError.New(.ConfigError, "invalid TLCP domain"))
+		}
+		if srvCfg.signCertDer.Len() == 0 || srvCfg.signKey.Len() == 0 ||
+				srvCfg.encCertDer.Len() == 0 || srvCfg.encKey.Len() == 0 {
+			return .Err(EdgeError.New(.ConfigError, "TLCP dual-cert config missing signing or encryption credentials"))
+		}
+		if srvCfg.requireClientAuth && srvCfg.clientCas.Len() == 0 {
+			return .Err(EdgeError.New(.ConfigError, "TLCP requireClientAuth requires at least one client CA"))
+		}
+		let signFp = "sha256:" + encoding.HexEncode(crypto.Sha256(srvCfg.signCertDer.AsSlice()).AsSlice())
+		let encFp = "sha256:" + encoding.HexEncode(crypto.Sha256(srvCfg.encCertDer.AsSlice()).AsSlice())
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		(*st).epoch += 1
+		let bundle = CertBundle{
+			domain: d
+			profile: .TlcpDualCert
+			certFingerprint: signFp
+			encCertFingerprint: encFp
+			epoch: (*st).epoch
+			notAfterUnix: 0
+		}
+		(*st).certs.Set(d, bundle)
+		(*st).activeTlcp = .Some(srvCfg)
+		.Ok(bundle)
+	}
+
+	/// Returns the active GM/T 0024 TLCP server configuration snapshot for newly accepted connections.
+	pub fun ActiveTlcpConfig(self) -> ?tlcp.TlcpServerConfig {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).activeTlcp
 	}
 
 	/// Resolves the active `CertBundle` for SNI `serverName` (exact match, then single-label wildcard).
