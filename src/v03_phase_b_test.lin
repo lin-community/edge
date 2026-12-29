@@ -1,0 +1,981 @@
+//! Phase B-1 / B-2 (`v0.3`) end-to-end tests for `lin-edge`:
+//! 1. `smart-http ^0.1.0` L7 ingress/radix core (RFC 9112 smuggling guards, `maxKeepAliveRequests = 0`,
+//!    zero-leak `RequestCtxPool`, streaming body bounds, `SwitchableProtocol` & `Hijack` WS upgrade)
+//! 2. `quic ^0.1.0` HTTP/3 listener + `Alt-Svc: h3=":443"; ma=86400` + OTel `"h3"` tracing
+//! 3. Verified SM2 `tlcp ^0.1.4` dual-certificate listener mode (GCM + CBC + mTLS + KeyUsage enforcement)
+//! 4. Zero-CDN admin console (`svg ^0.1.0` / `icons ^0.1.0` / `chart ^0.2.1`, strict CSP nonce, XSS-escaped)
+
+@file:When(BuildTarget.IS_TEST)
+
+import asn1
+import bytes
+import gm
+import otel
+import quic
+import smart_http
+import smart_socket
+import std.crypto
+import std.net
+import std.strings
+import std.testing
+import std.time
+import tlcp
+
+fun V03WriteAllTcp(var stream: net.TcpStream, data: Slice[U8]) -> Bool {
+	var pos: I64 = 0
+	let n = data.Len()
+	for pos < n {
+		match stream.Write(data[pos..n]) {
+			.Ok(w) => {
+				if w <= 0 {
+					return false
+				}
+				pos += w
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun V03ReadUntilContains(var stream: net.TcpStream, needle: String, maxBytes: I64) -> String {
+	stream.SetReadTimeout(time.Duration.FromMillis(4000))
+	let buf = List[U8].WithCapacity(1024)
+	for buf.Len() < maxBytes {
+		match stream.Read(buf, 4096) {
+			.Ok(n) => {
+				if n == 0 {
+					break
+				}
+				let s = String.FromBytes(buf.AsSlice())
+				if s.Contains(needle) {
+					return s
+				}
+			}
+			.Err(_) => break
+		}
+	}
+	String.FromBytes(buf.AsSlice())
+}
+
+fun V03MakeSeed32(seed: U8) -> Array[U8, 32] {
+	var out = Array[U8, 32].Zero()
+	var i: I64 = 0
+	for i < 32 {
+		out[i] = (i * 19 + seed as I64 & 0xFF) as U8
+		i += 1
+	}
+	out
+}
+
+fun V03MakeSm2Key(seedByte: U8) -> gm.Sm2PrivateKey {
+	let raw = List[U8].WithCapacity(32)
+	var i: I64 = 0
+	for i < 31 {
+		raw.Push((i * 11 + seedByte as I64 & 0xFF) as U8)
+		i += 1
+	}
+	raw.Push(seedByte | 1u8)
+	match gm.Sm2PrivateKey.FromBytes(raw) {
+		.Ok(k) => k
+		.Err(e) => panic ("sm2 test key: " + e.ToString())
+	}
+}
+
+fun V03IssueSm2Cert(
+	subjectCn: String,
+	issuerCn: String,
+	serialByte: U8,
+	subjectPub: gm.Sm2PublicKey,
+	issuerPriv: gm.Sm2PrivateKey,
+	sans: List[String],
+	isCa: Bool,
+	keyUsage: I64,
+) -> List[U8] {
+	let spki = match tlcp.BuildSm2SpkiDer(subjectPub) {
+		.Ok(s) => s
+		.Err(e) => panic ("sm2 spki: " + e.ToString())
+	}
+	let serial: List[U8] = [0x02u8, serialByte]
+	match asn1.BuildSelfSignedCertDer(
+		subjectCn,
+		issuerCn,
+		serial.AsSlice(),
+		"240101000000Z",
+		"350101000000Z",
+		spki.AsSlice(),
+		asn1.OID_SM2_WITH_SM3,
+		sans,
+		isCa,
+		keyUsage,
+		(tbs: Slice[U8]) => {
+			let tbsList = List[U8].WithCapacity(tbs.Len())
+			tbsList.AppendSlice(tbs)
+			match gm.Sm2Sign(issuerPriv, gm.Sm2DefaultUserId(), tbsList) {
+				.Ok(sig) => .Ok(sig.ToDerBytes())
+				.Err(e) => .Err(e.ToString())
+			}
+		},
+	) {
+		.Ok(der) => der
+		.Err(e) => panic ("sm2 cert: " + e.ToString())
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+pub fun TestV03SmartHttpIngressSmugglingPoolAndKeepAlive(t: ^testing.Test) {
+	// 1. Start loopback HTTP origin server for Singleflight + LB cache verification
+	var upLn = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer upLn.Close()
+	let upPort = upLn.Port() as I64
+	let upTask = spawn {
+		var c = match upLn.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		defer c.Close()
+		c.SetReadTimeout(time.Duration.FromMillis(4000))
+		let buf = List[U8].WithCapacity(1024)
+		for !String.FromBytes(buf.AsSlice()).Contains("\r\n\r\n") {
+			match c.Read(buf, 1024) {
+				.Ok(n) => if n == 0 {
+					break
+				}
+				.Err(_) => break
+			}
+		}
+		let body = #"{"backend":"smart-edge","ok":true}"#
+		let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: public, max-age=60\r\nContent-Length: " +
+			body.Len().ToString() + "\r\nConnection: close\r\n\r\n" + body
+		V03WriteAllTcp(var c, resp.Bytes())
+	}
+
+	var cfg = EdgeConfig.Default()
+	cfg.allowLoopbackUpstreams = true
+	cfg.maxKeepAliveRequests = 0
+	cfg.h3AltSvc = BuildAltSvcHeader(443, 86400)
+	t.Equal(cfg.h3AltSvc, #"h3=":443"; ma=86400"#)
+	cfg.upstreams = [
+		UpstreamPoolConfig{
+			name: "api"
+			policy: .WeightedRoundRobin
+			targets: [UpstreamTarget{ host: "127.0.0.1"; port: upPort; weight: 1 }]
+		},
+	]
+	cfg.routes = [
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/api/"
+			target: .Upstream("api")
+			cacheTtlSec: 60
+		},
+	]
+	let httpCfg = BuildEdgeHttpServerConfig(cfg)
+	t.Equal(httpCfg.maxKeepAliveRequests, 0, "default maxKeepAliveRequests must be 0 (unlimited)")
+
+	let engine = match EdgeEngine.New(cfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = engine.fns.Deploy("echoauth", WasmSandboxBudget.Default(), (ctx: FnContext) => {
+		try ctx.ConsumeFuel(5)
+		let hasAuth = ctx.request.Header("authorization").Len() > 0
+		let hasCookie = ctx.request.Header("cookie").Len() > 0
+		.Ok(EdgeResponse.Text(
+			200,
+			"auth=" + (if hasAuth { "yes" } else { "no" }) + ",cookie=" + (if hasCookie { "yes" } else { "no" }),
+		))
+	})
+
+	let srv = match SmartEdgeServer.Bind(engine, "127.0.0.1:0") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let port = srv.Port()
+	srv.StartBackground()
+	defer srv.Shutdown()
+
+	// 2. Keep-Alive + Alt-Svc + zero-leak RequestCtxPool isolation across requests on same connection
+	var cli = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer cli.Close()
+
+	let req1 = "GET /fn/echoauth HTTP/1.1\r\nHost: edge.local\r\nAuthorization: Bearer tenant-A-secret-token\r\nCookie: sid=secret-cookie-A\r\n\r\n"
+	t.Assert(V03WriteAllTcp(var cli, req1.Bytes()))
+	let r1 = V03ReadUntilContains(var cli, "auth=yes,cookie=yes", 4096)
+	t.Assert(r1.Contains("HTTP/1.1 200 OK"))
+	t.Assert(r1.Contains(#"Alt-Svc: h3=":443"; ma=86400"#))
+
+	// Second request on same keep-alive connection has NO auth/cookie -> must NOT see leaked headers!
+	let req2 = "GET /fn/echoauth HTTP/1.1\r\nHost: edge.local\r\n\r\n"
+	t.Assert(V03WriteAllTcp(var cli, req2.Bytes()))
+	let r2 = V03ReadUntilContains(var cli, "auth=no,cookie=no", 4096)
+	t.Assert(r2.Contains("HTTP/1.1 200 OK"))
+
+	// Upstream reverse proxy + 2-tier CDN cache MISS then HIT over smart-http keep-alive
+	let req3 = "GET /api/items HTTP/1.1\r\nHost: edge.local\r\n\r\n"
+	t.Assert(V03WriteAllTcp(var cli, req3.Bytes()))
+	let r3 = V03ReadUntilContains(var cli, #"{"backend":"smart-edge","ok":true}"#, 4096)
+	t.Assert(r3.Contains("X-Cache: MISS"))
+	t.Assert(upTask.Join())
+
+	let req4 = "GET /api/items HTTP/1.1\r\nHost: edge.local\r\nConnection: close\r\n\r\n"
+	t.Assert(V03WriteAllTcp(var cli, req4.Bytes()))
+	let r4 = V03ReadUntilContains(var cli, #"{"backend":"smart-edge","ok":true}"#, 4096)
+	t.Assert(r4.Contains("X-Cache: HIT"))
+
+	// Verify RequestCtxPool reused & explicitly zeroized sensitive bytes!
+	let pstats = srv.PoolStats()
+	t.Assert(pstats.reused >= 1, "expected RequestCtxPool reuse >= 1")
+	t.Assert(pstats.totalZeroizedBytes > 0, "expected sensitive Authorization/Cookie bytes explicitly zeroized")
+
+	// 3. RFC 9112 smuggling rejection (CL.TE & CL.CL) through smart-http ingress
+	let smugglePayloads: List[String] = [
+		"POST /healthz HTTP/1.1\r\nHost: edge.local\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+		"POST /healthz HTTP/1.1\r\nHost: edge.local\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello",
+	]
+	var si: I64 = 0
+	for si < smugglePayloads.Len() {
+		var badCli = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+			.Ok(s) => s
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Assert(V03WriteAllTcp(var badCli, smugglePayloads[si].Bytes()))
+		let badResp = V03ReadUntilContains(var badCli, "\r\n\r\n", 2048)
+		t.Assert(badResp.Contains("HTTP/1.1 400"), "smuggling payload must be rejected with 400: " + badResp)
+		badCli.Close()
+		si += 1
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+pub fun TestV03SmartHttpStreamingBoundsAndSwitchableProtocolUpgrade(t: ^testing.Test) {
+	// 1. Streaming-bounded smart-http server: maxBufferedBytes=2048, maxBodyBytes=512 KiB
+	var sCfg = EdgeConfig.Default()
+	sCfg.maxBodyBytes = 524_288 // 512 KiB
+	let sEng = match EdgeEngine.New(sCfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = sEng.fns.Deploy("ingest", WasmSandboxBudget.Default(), (ctx: FnContext) => {
+		try ctx.ConsumeFuel(5)
+		.Ok(EdgeResponse.Text(200, "streamed=" + ctx.request.Header("x-edge-stream-bytes")))
+	})
+	let streamSrv = match SmartEdgeServer.BindStreaming(sEng, "127.0.0.1:0", 2048) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	streamSrv.StartBackground()
+	defer streamSrv.Shutdown()
+
+	// Stream 256 KiB upload -> succeeds in O(chunk) memory even though maxBufferedBytes == 2048!
+	var uCli = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), streamSrv.Port())) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let uploadSize: I64 = 262_144
+	let hdr = "POST /fn/ingest HTTP/1.1\r\nHost: stream.local\r\nContent-Length: " +
+		uploadSize.ToString() + "\r\nConnection: close\r\n\r\n"
+	t.Assert(V03WriteAllTcp(var uCli, hdr.Bytes()))
+	let blk = List[U8].WithCapacity(8192)
+	var bi: I64 = 0
+	for bi < 8192 {
+		blk.Push(b'Z')
+		bi += 1
+	}
+	var sent: I64 = 0
+	for sent < uploadSize {
+		t.Assert(V03WriteAllTcp(var uCli, blk.AsSlice()))
+		sent += 8192
+	}
+	let uResp = V03ReadUntilContains(var uCli, "streamed=262144", 4096)
+	t.Assert(uResp.Contains("HTTP/1.1 200 OK"))
+	t.Assert(uResp.Contains("X-Edge-Stream: true"))
+	uCli.Close()
+
+	// Oversize upload (> 512 KiB) rejected immediately with 413!
+	var oCli = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), streamSrv.Port())) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let overHdr = "POST /fn/ingest HTTP/1.1\r\nHost: stream.local\r\nContent-Length: 600000\r\nConnection: close\r\n\r\n"
+	t.Assert(V03WriteAllTcp(var oCli, overHdr.Bytes()))
+	let overResp = V03ReadUntilContains(var oCli, "\r\n\r\n", 2048)
+	t.Assert(overResp.Contains("HTTP/1.1 413"))
+	oCli.Close()
+
+	// 2. SwitchableProtocol WebSocket/binary hot upgrade with sticky frame in ONE TCP packet!
+	let frameCh = Channel[String].New(1)
+	let binProto = smart_socket.LengthFieldProtocol(4, false, 4096)
+	let upgEng = match EdgeEngine.New(EdgeConfig.Default()) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let upgSrv = match SmartEdgeServer.BindWithUpgradedProtocol(upgEng, "127.0.0.1:0", binProto, (_sess, frame) => {
+		_ = frameCh.TrySend(String.FromBytes(frame.AsSlice()))
+	}) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	upgSrv.StartBackground()
+	defer upgSrv.Shutdown()
+
+	var wsCli = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), upgSrv.Port())) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer wsCli.Close()
+	var sticky = List[U8].WithCapacity(256)
+	bytes.AppendString(
+		sticky,
+		"GET /ws/live HTTP/1.1\r\nHost: edge.local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+	)
+	let binPayload = List[U8].New()
+	bytes.AppendString(binPayload, "LIN-EDGE-SWITCHABLE-OK")
+	let binEnc = binProto.encode
+	t.Assert(binEnc(binPayload, var sticky).IsOk())
+	t.Assert(V03WriteAllTcp(var wsCli, sticky.AsSlice()))
+
+	let resp101 = V03ReadUntilContains(var wsCli, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", 4096)
+	t.Assert(resp101.Contains("HTTP/1.1 101 Switching Protocols"))
+	match frameCh.RecvTimeoutMs(3000) {
+		.Ok(got) => t.Equal(got, "LIN-EDGE-SWITCHABLE-OK")
+		_ => t.Fail("SwitchableProtocol hot upgrade lost sticky frame")
+	}
+
+	// 3. Upstream WebSocket reverse proxy passthrough via SmartEdgeServer Session.Hijack()
+	var wsUpLn = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer wsUpLn.Close()
+	let wsUpPort = wsUpLn.Port() as I64
+	let wsUpTask = spawn {
+		var c = match wsUpLn.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		defer c.Close()
+		c.SetReadTimeout(time.Duration.FromMillis(4000))
+		let hdrBuf = List[U8].WithCapacity(1024)
+		for !String.FromBytes(hdrBuf.AsSlice()).Contains("\r\n\r\n") {
+			match c.Read(hdrBuf, 1024) {
+				.Ok(n) => if n == 0 {
+					return false
+				}
+				.Err(_) => return false
+			}
+		}
+		let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+		if !V03WriteAllTcp(var c, resp.Bytes()) {
+			return false
+		}
+		let fb = List[U8].WithCapacity(64)
+		match c.Read(fb, 64) {
+			.Ok(n) => {
+				if n <= 0 {
+					return false
+				}
+				V03WriteAllTcp(var c, fb.AsSlice())
+			}
+			.Err(_) => false
+		}
+	}
+
+	var wsCfg = EdgeConfig.Default()
+	wsCfg.allowLoopbackUpstreams = true
+	wsCfg.wsIdleTimeoutMs = 2000
+	wsCfg.upstreams = [
+		UpstreamPoolConfig{
+			name: "ws-up"
+			policy: .WeightedRoundRobin
+			targets: [UpstreamTarget{ host: "127.0.0.1"; port: wsUpPort; weight: 1 }]
+		},
+	]
+	wsCfg.routes = [
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/ws/"
+			target: .Upstream("ws-up")
+			cacheTtlSec: 0
+		},
+	]
+	let wsEng = match EdgeEngine.New(wsCfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let wsSrv = match SmartEdgeServer.Bind(wsEng, "127.0.0.1:0") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	wsSrv.StartBackground()
+	defer wsSrv.Shutdown()
+
+	var hjCli = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), wsSrv.Port())) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer hjCli.Close()
+	let wsUpReq = "GET /ws/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	t.Assert(V03WriteAllTcp(var hjCli, wsUpReq.Bytes()))
+	let up101 = V03ReadUntilContains(var hjCli, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", 4096)
+	t.Assert(up101.Contains("101 Switching Protocols"))
+	let frame: List[U8] = [0x81u8, 0x04u8, b'p', b'i', b'n', b'g']
+	t.Assert(V03WriteAllTcp(var hjCli, frame.AsSlice()))
+	let echoBuf = List[U8].WithCapacity(32)
+	match hjCli.Read(echoBuf, 32) {
+		.Ok(n) => {
+			t.Equal(n, 6)
+			t.Assert(echoBuf.AsSlice() == frame.AsSlice())
+		}
+		.Err(e) => t.Fail("ws hijack echo failed: " + e.ToString())
+	}
+	hjCli.Close()
+	t.Assert(wsUpTask.Join())
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+pub fun TestV03QuicHttp3ListenerAndAltSvcE2E(t: ^testing.Test) {
+	// 1. Unit checks: Alt-Svc formatting & RFC 9114 hop-by-hop header stripping
+	t.Equal(BuildAltSvcHeader(443, 86400), #"h3=":443"; ma=86400"#)
+	let sampleResp = EdgeResponse.Text(200, "ok")
+	sampleResp.headers.Set("Connection", "keep-alive")
+	sampleResp.headers.Set("Transfer-Encoding", "chunked")
+	sampleResp.headers.Set("X-Custom", "v3")
+	let h3Conv = EdgeResponseToH3Response(4u64, sampleResp)
+	t.Equal(h3Conv.status, 200)
+	var sawForbidden = false
+	var sawCustom = false
+	for h in h3Conv.headers {
+		if h.name == "connection" || h.name == "transfer-encoding" {
+			sawForbidden = true
+		}
+		if h.name == "x-custom" && h.value == "v3" {
+			sawCustom = true
+		}
+	}
+	t.Assert(!sawForbidden, "RFC 9114 forbids Connection/Transfer-Encoding in HTTP/3")
+	t.Assert(sawCustom, "custom header must be preserved in lowercase for QPACK")
+
+	// 2. Start loopback HTTP origin for HTTP/3 -> upstream reverse proxy + CDN cache verification
+	var upLn = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer upLn.Close()
+	let upPort = upLn.Port() as I64
+	let upTask = spawn {
+		var c = match upLn.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		defer c.Close()
+		c.SetReadTimeout(time.Duration.FromMillis(4000))
+		let buf = List[U8].WithCapacity(1024)
+		for !String.FromBytes(buf.AsSlice()).Contains("\r\n\r\n") {
+			match c.Read(buf, 1024) {
+				.Ok(n) => if n == 0 {
+					break
+				}
+				.Err(_) => break
+			}
+		}
+		let body = "h3-origin-payload"
+		let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: public, max-age=60\r\nContent-Length: " +
+			body.Len().ToString() + "\r\nConnection: close\r\n\r\n" + body
+		V03WriteAllTcp(var c, resp.Bytes())
+	}
+
+	var cfg = EdgeConfig.Default()
+	cfg.allowLoopbackUpstreams = true
+	cfg.h3AltSvc = BuildAltSvcHeader(443, 86400)
+	cfg.upstreams = [
+		UpstreamPoolConfig{
+			name: "h3-api"
+			policy: .WeightedRoundRobin
+			targets: [UpstreamTarget{ host: "127.0.0.1"; port: upPort; weight: 1 }]
+		},
+	]
+	cfg.routes = [
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/api/"
+			target: .Upstream("h3-api")
+			cacheTtlSec: 60
+		},
+	]
+	let engine = match EdgeEngine.New(cfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = engine.fns.Deploy("h3ping", WasmSandboxBudget.Default(), (ctx: FnContext) => {
+		try ctx.ConsumeFuel(5)
+		.Ok(EdgeResponse.Json(200, #"{"proto":"h3","fn":"h3ping"}"#))
+	})
+
+	let srvSeed = V03MakeSeed32(73u8)
+	var qCfg = quic.QuicConfig.DefaultServer(srvSeed, V03MakeSeed32(91u8))
+	qCfg.requireRetry = true
+	let h3Srv = match EdgeH3Server.Bind(engine, "127.0.0.1:0", qCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("EdgeH3Server.Bind failed: " + e.ToString())
+			return
+		}
+	}
+	defer h3Srv.Shutdown()
+	h3Srv.StartBackground()
+	t.Assert(h3Srv.AltSvcHeader(86400).StartsWith("h3=\":"))
+
+	let addr = "127.0.0.1:" + (h3Srv.Port() as I64).ToString()
+	var cliCfg = quic.QuicConfig.DefaultClient("localhost")
+	cliCfg.expectedServerEd25519Pub = .Some(crypto.Ed25519PublicKey(srvSeed))
+	let cli = match quic.H3Client.Connect(addr, cliCfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("H3Client.Connect failed: " + e.ToString())
+			return
+		}
+	}
+	defer cli.Close()
+
+	let rHealth = match cli.Request(quic.H3Request.Get("localhost", "/healthz"), 3000) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("H3 /healthz failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(rHealth.status, 200)
+	t.Equal(String.FromBytes(rHealth.body.AsSlice()), #"{"status":"ok","service":"lin-edge"}"#)
+
+	let rFn = match cli.Request(quic.H3Request.Get("localhost", "/fn/h3ping"), 3000) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("H3 /fn/h3ping failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(rFn.status, 200)
+	t.Equal(String.FromBytes(rFn.body.AsSlice()), #"{"proto":"h3","fn":"h3ping"}"#)
+
+	// Proxied upstream MISS then cached HIT over HTTP/3!
+	let rUp1 = match cli.Request(quic.H3Request.Get("localhost", "/api/data"), 3000) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("H3 /api/data MISS failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(rUp1.status, 200)
+	t.Equal(String.FromBytes(rUp1.body.AsSlice()), "h3-origin-payload")
+	t.Assert(upTask.Join())
+
+	let rUp2 = match cli.Request(quic.H3Request.Get("localhost", "/api/data"), 3000) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("H3 /api/data HIT failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(rUp2.status, 200)
+	t.Equal(String.FromBytes(rUp2.body.AsSlice()), "h3-origin-payload")
+	var sawHit = false
+	for h in rUp2.headers {
+		if h.name == "x-cache" && h.value == "HIT" {
+			sawHit = true
+		}
+	}
+	t.Assert(sawHit, "second HTTP/3 request must hit CDN cache")
+
+	// Verify OTel spans recorded `"h3"` protocol!
+	let spans = engine.tracer.CompletedSpans()
+	t.Assert(spans.Len() >= 4)
+	var sawH3Span = false
+	for sp in spans {
+		for attr in sp.attributes {
+			if attr.key == "lin_edge.protocol" && attr.value == otel.AttrValue.Str("h3") {
+				sawH3Span = true
+			}
+		}
+	}
+	t.Assert(sawH3Span, "OTel span must record lin_edge.protocol=h3")
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+pub fun TestV03Sm2TlcpDualCertSmartHttpAndMtlsE2E(t: ^testing.Test) {
+	// 1. Build real SM2 Root CA + dual-cert Server (signing + encryption) + dual-cert Client PKI
+	let caKey = V03MakeSm2Key(0x31u8)
+	let srvSignKey = V03MakeSm2Key(0x32u8)
+	let srvEncKey = V03MakeSm2Key(0x33u8)
+	let cliSignKey = V03MakeSm2Key(0x34u8)
+	let cliEncKey = V03MakeSm2Key(0x35u8)
+	let emptySans: List[String] = []
+	let srvSans: List[String] = ["gm.edge.local", "127.0.0.1"]
+	let cliSans: List[String] = ["gm-client-01"]
+
+	let caCertDer = V03IssueSm2Cert(
+		"Lin-Edge SM2 Root CA",
+		"Lin-Edge SM2 Root CA",
+		0x10u8,
+		caKey.PublicKey(),
+		caKey,
+		emptySans,
+		true,
+		asn1.KEY_USAGE_KEY_CERT_SIGN | asn1.KEY_USAGE_CRL_SIGN,
+	)
+	let srvSignCertDer = V03IssueSm2Cert(
+		"gm.edge.local",
+		"Lin-Edge SM2 Root CA",
+		0x11u8,
+		srvSignKey.PublicKey(),
+		caKey,
+		srvSans,
+		false,
+		asn1.KEY_USAGE_DIGITAL_SIGNATURE,
+	)
+	let srvEncCertDer = V03IssueSm2Cert(
+		"gm.edge.local",
+		"Lin-Edge SM2 Root CA",
+		0x12u8,
+		srvEncKey.PublicKey(),
+		caKey,
+		srvSans,
+		false,
+		asn1.KEY_USAGE_KEY_ENCIPHERMENT | asn1.KEY_USAGE_DATA_ENCIPHERMENT,
+	)
+	let cliSignCertDer = V03IssueSm2Cert(
+		"gm-client-01",
+		"Lin-Edge SM2 Root CA",
+		0x13u8,
+		cliSignKey.PublicKey(),
+		caKey,
+		cliSans,
+		false,
+		asn1.KEY_USAGE_DIGITAL_SIGNATURE,
+	)
+	let cliEncCertDer = V03IssueSm2Cert(
+		"gm-client-01",
+		"Lin-Edge SM2 Root CA",
+		0x14u8,
+		cliEncKey.PublicKey(),
+		caKey,
+		cliSans,
+		false,
+		asn1.KEY_USAGE_KEY_ENCIPHERMENT,
+	)
+
+	var cfg = EdgeConfig.Default()
+	cfg.h3AltSvc = BuildAltSvcHeader(443, 86400)
+	let engine = match EdgeEngine.New(cfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = engine.fns.Deploy("whoami", WasmSandboxBudget.Default(), (ctx: FnContext) => {
+		try ctx.ConsumeFuel(5)
+		.Ok(EdgeResponse.Text(200, "gm-cn=" + ctx.request.Header("x-tls-client-cn")))
+	})
+
+	// Fail-closed: cannot bind TLCP before installing validated dual-cert bundle
+	t.Assert(SmartEdgeServer.BindTlcp(engine, "127.0.0.1:0").IsErr())
+
+	// Fail-closed: swapped KeyUsage (encryption cert passed as signing cert) MUST be rejected!
+	let swappedCfg = tlcp.TlcpServerConfig{
+		signCertDer: srvEncCertDer
+		signKey: srvEncKey.ToBytes()
+		encCertDer: srvSignCertDer
+		encKey: srvSignKey.ToBytes()
+		suites: [.EccSm4GcmSm3, .EccSm4CbcSm3]
+		requireClientAuth: false
+		readTimeoutMs: 10000
+		writeTimeoutMs: 10000
+	}
+	t.Assert(engine.certs.InstallTlcpConfig("gm.edge.local", swappedCfg).IsErr())
+
+	// Install valid SM2 dual-cert TLCP mTLS server config
+	let tlcpSrvCfg = tlcp.TlcpServerConfig{
+		signCertDer: srvSignCertDer
+		signKey: srvSignKey.ToBytes()
+		encCertDer: srvEncCertDer
+		encKey: srvEncKey.ToBytes()
+		clientCas: [caCertDer]
+		suites: [.EccSm4GcmSm3, .EccSm4CbcSm3]
+		requireClientAuth: true
+		readTimeoutMs: 10000
+		writeTimeoutMs: 10000
+	}
+	let bundle = match engine.certs.InstallTlcpConfig("gm.edge.local", tlcpSrvCfg) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("InstallTlcpConfig failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(bundle.profile == .TlcpDualCert)
+	t.Equal(bundle.epoch, 1)
+
+	let tlcpSrv = match SmartEdgeServer.BindTlcp(engine, "127.0.0.1:0") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("SmartEdgeServer.BindTlcp failed: " + e.ToString())
+			return
+		}
+	}
+	tlcpSrv.StartBackground()
+	defer tlcpSrv.Shutdown()
+	let port = tlcpSrv.Port() as I64
+
+	// 2. Connect with ECC_SM4_GCM_SM3 + valid SM2 client dual certs -> succeeds & stamps verified CN!
+	let gcmCliCfg = tlcp.TlcpClientConfig{
+		serverName: "gm.edge.local"
+		rootCas: [caCertDer]
+		clientSignCertDer: cliSignCertDer
+		clientSignKey: cliSignKey.ToBytes()
+		clientEncCertDer: cliEncCertDer
+		clientEncKey: cliEncKey.ToBytes()
+		suites: [.EccSm4GcmSm3]
+		insecureSkipVerify: false
+		readTimeoutMs: 10000
+		writeTimeoutMs: 10000
+	}
+	var gcmStream = match tlcp.TlcpClient.Connect("127.0.0.1", port, gcmCliCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("TLCP GCM connect failed: " + e.ToString())
+			return
+		}
+	}
+	let reqWire = "GET /fn/whoami HTTP/1.1\r\nHost: gm.edge.local\r\nX-Tls-Client-Cn: spoofed-evil\r\nConnection: close\r\n\r\n"
+	t.Assert(gcmStream.WriteAll(reqWire.Bytes()).IsOk())
+	let gcmRespBuf = List[U8].WithCapacity(1024)
+	for gcmRespBuf.Len() < 4096 {
+		match gcmStream.Read(1024) {
+			.Ok(ch) => {
+				if ch.Len() == 0 {
+					break
+				}
+				gcmRespBuf.AppendSlice(ch.AsSlice())
+			}
+			.Err(_) => break
+		}
+	}
+	gcmStream.Close()
+	let gcmRespStr = String.FromBytes(gcmRespBuf.AsSlice())
+	t.Assert(gcmRespStr.Contains("HTTP/1.1 200 OK"), "TLCP GCM missing 200: " + gcmRespStr)
+	t.Assert(
+		gcmRespStr.Contains("gm-cn=gm-client-01"),
+		"TLCP mTLS must stamp verified SM2 CN and block spoof: " + gcmRespStr,
+	)
+	t.Assert(gcmRespStr.Contains(#"Alt-Svc: h3=":443"; ma=86400"#))
+
+	// 3. Connect with ECC_SM4_CBC_SM3 -> also verified cleanly!
+	let cbcCliCfg = tlcp.TlcpClientConfig{
+		serverName: "gm.edge.local"
+		rootCas: [caCertDer]
+		clientSignCertDer: cliSignCertDer
+		clientSignKey: cliSignKey.ToBytes()
+		clientEncCertDer: cliEncCertDer
+		clientEncKey: cliEncKey.ToBytes()
+		suites: [.EccSm4CbcSm3]
+		insecureSkipVerify: false
+		readTimeoutMs: 10000
+		writeTimeoutMs: 10000
+	}
+	var cbcStream = match tlcp.TlcpClient.Connect("127.0.0.1", port, cbcCliCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("TLCP CBC connect failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(cbcStream.WriteAll("GET /healthz HTTP/1.1\r\nHost: gm.edge.local\r\nConnection: close\r\n\r\n".Bytes())
+		.IsOk())
+	let cbcBuf = List[U8].WithCapacity(1024)
+	for cbcBuf.Len() < 4096 {
+		match cbcStream.Read(1024) {
+			.Ok(ch) => {
+				if ch.Len() == 0 {
+					break
+				}
+				cbcBuf.AppendSlice(ch.AsSlice())
+			}
+			.Err(_) => break
+		}
+	}
+	cbcStream.Close()
+	let cbcStr = String.FromBytes(cbcBuf.AsSlice())
+	t.Assert(cbcStr.Contains("HTTP/1.1 200 OK") && cbcStr.Contains(#""status":"ok""#))
+
+	// 4. Unauthenticated TLCP client (no client cert) MUST fail handshake when requireClientAuth=true!
+	let noCertCfg = tlcp.TlcpClientConfig{
+		serverName: "gm.edge.local"
+		rootCas: [caCertDer]
+		suites: [.EccSm4GcmSm3]
+		insecureSkipVerify: false
+		readTimeoutMs: 5000
+		writeTimeoutMs: 5000
+	}
+	t.Assert(tlcp.TlcpClient.Connect("127.0.0.1", port, noCertCfg).IsErr())
+}
+
+@Test
+pub fun TestV03ZeroCdnDashboardSvgIconsChartAndCspXss(t: ^testing.Test) {
+	var cfg = EdgeConfig.Default()
+	cfg.allowLoopbackUpstreams = true
+	cfg.upstreams = [
+		UpstreamPoolConfig{
+			name: #"<script>alert("xss")</script>"#
+			policy: .WeightedRoundRobin
+			targets: [UpstreamTarget{ host: "127.0.0.1"; port: 9999; weight: 1 }]
+		},
+	]
+	let engine = match EdgeEngine.New(cfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// 1. Live HTTP response from `/_edge/dashboard` emits strict CSP nonce & zero external CDNs
+	let respDark = engine.HandleRequest(EdgeRequest.Simple("GET", "/_edge/dashboard"))
+	t.Equal(respDark.status, 200)
+	let csp = respDark.headers.GetOr("Content-Security-Policy", "")
+	t.Assert(csp.Contains("default-src 'none'"), "CSP must deny default-src")
+	t.Assert(csp.Contains("style-src 'nonce-"), "CSP must enforce style-src nonce")
+	t.Assert(!csp.Contains("unsafe-inline") && !csp.Contains("unsafe-eval"), "CSP must not allow unsafe-inline/eval")
+	t.Equal(respDark.headers.GetOr("X-Frame-Options", ""), "DENY")
+
+	// Extract nonce from CSP header and verify exact match with `<style nonce="...">` in HTML!
+	let noncePrefix = "style-src 'nonce-"
+	let nStart = match csp.IndexOf(noncePrefix) {
+		.Some(idx) => idx + noncePrefix.Len()
+		.None => {
+			t.Fail("nonce missing in CSP: " + csp)
+			return
+		}
+	}
+	let rest = csp.Slice(nStart, csp.Len())
+	let nEnd = match rest.IndexOf("'") {
+		.Some(idx) => idx
+		.None => {
+			t.Fail("unterminated nonce in CSP")
+			return
+		}
+	}
+	let nonceVal = rest.Slice(0, nEnd)
+	t.Assert(nonceVal.Len() >= 16, "CSP nonce must be >= 16 chars")
+
+	let html = String.FromBytes(respDark.body.AsSlice())
+	t.Assert(html.Contains("<style nonce=\"" + nonceVal + "\">"), "HTML style tag nonce must match CSP header")
+	t.Assert(html.Contains("<svg"), "dashboard must contain inline SVG charts & icons")
+	t.Assert(html.Contains(#"data-icon="router""#), "dashboard must embed icons package vector icons")
+	t.Assert(html.Contains("CDN Cache Distribution"), "dashboard must embed chart package inline SVG chart")
+	t.Assert(html.Contains("Upstream Pool Telemetry"), "dashboard must embed upstream chart")
+	t.Assert(html.Contains("TLS1.3+TLCP+H3"), "dashboard must display TLS1.3+TLCP+H3 capability")
+
+	// Verify ZERO external CDN references!
+	let lowerHtml = html.ToAsciiLower()
+	t.Assert(!lowerHtml.Contains("cdn."), "dashboard must have zero external CDN references")
+	t.Assert(!lowerHtml.Contains("unpkg.com"), "dashboard must not reference unpkg")
+	t.Assert(!lowerHtml.Contains("jsdelivr.net"), "dashboard must not reference jsdelivr")
+	t.Assert(!lowerHtml.Contains("fonts.googleapis"), "dashboard must not reference Google Fonts")
+	t.Assert(!lowerHtml.Contains("cdnjs"), "dashboard must not reference cdnjs")
+
+	// Verify XSS payload in upstream pool name is strictly escaped (zero raw `<script>`)!
+	t.Assert(!html.Contains("<script>alert("), "raw XSS script tag must be escaped in dashboard HTML")
+	t.Assert(html.Contains("&lt;script&gt;"), "escaped script tag must appear safely")
+
+	// 2. Light theme renders cleanly too
+	let respLight = engine.HandleRequest(EdgeRequest.Simple("GET", "/_edge/dashboard?theme=light"))
+	t.Equal(respLight.status, 200)
+	t.Assert(String.FromBytes(respLight.body.AsSlice()).Contains("<svg"))
+
+	// 3. Verify `svg.SanitizeSvg` strips malicious scripts, event handlers, foreignObject, and external hrefs!
+	let hostileSvg = #"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" onload="alert(1)"><script>evil()</script><foreignObject><b>x</b></foreignObject><a href="https://evil.test/steal"><path d="M0 0h24" onclick="hack()"/></a></svg>"#
+	let cleanSvg = SanitizeDashboardSvg(hostileSvg)
+	t.Assert(cleanSvg.Contains("<svg"))
+	t.Assert(!cleanSvg.Contains("<script"), "svg sanitizer must strip <script>")
+	t.Assert(!cleanSvg.Contains("onload"), "svg sanitizer must strip onload=")
+	t.Assert(!cleanSvg.Contains("onclick"), "svg sanitizer must strip onclick=")
+	t.Assert(!cleanSvg.Contains("foreignObject"), "svg sanitizer must strip foreignObject")
+	t.Assert(!cleanSvg.Contains("evil.test"), "svg sanitizer must strip external href")
+
+	// 4. Malicious caller-supplied CSP nonce cannot break out of attribute!
+	let injectedHtml = RenderEdgeDashboardHtmlWithNonce(
+		.Dark,
+		"\"><script>alert(1)</script>",
+		1,
+		1,
+		engine.cache.Stats(),
+		[],
+		[],
+	)
+	t.Assert(!injectedHtml.Contains("<script>alert(1)</script>"), "malicious nonce must be rejected/replaced")
+}

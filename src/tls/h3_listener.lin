@@ -1,0 +1,161 @@
+//! RFC 9114 HTTP/3 over QUIC v1 (`lin-community/quic`) frame-to-edge-route adapter,
+//! RFC 7838 `Alt-Svc` header builder, and live UDP `H3Listener`.
+//!
+//! Note: Offline & loopback E2E verification uses pure-Lin `quic.H3Server` + `quic.H3Client`;
+//! external `curl --http3-only` interop is explicitly tracked as Gate 7.
+
+import quic
+import std.strings
+import lin_edge.core as edge_core
+
+/// Builds an RFC 7838 / RFC 9114 `Alt-Svc` header value (e.g. `h3=":443"; ma=86400`).
+pub fun BuildAltSvcHeader(port: I64, maxAgeSec: I64) -> String {
+	edge_core.EdgeConfig.DefaultAltSvc(port, maxAgeSec)
+}
+
+/// Returns `true` if `lowerName` is a connection-specific HTTP/1.1 header forbidden in HTTP/3 (RFC 9114 §4.2).
+fun IsForbiddenH3Header(lowerName: String) -> Bool {
+	lowerName == "connection" || lowerName == "keep-alive" || lowerName == "proxy-connection" ||
+		lowerName == "transfer-encoding" || lowerName == "upgrade" || lowerName == "te"
+}
+
+/// Translates a decoded RFC 9114 `quic.H3Request` into an `EdgeRequest` for full edge pipeline
+/// dispatch (routing, 2-tier CDN cache, Singleflight, rate-limit, compression, OTel, `lin-fn`).
+pub fun H3RequestToEdgeRequest(req: quic.H3Request, clientIp: String) -> edge_core.EdgeRequest {
+	let target = if req.path.Len() > 0 { req.path } else { "/" }
+	var cleanPath = target
+	var query = ""
+	if let .Some(qIdx) = target.IndexOf("?") {
+		cleanPath = target.Slice(0, qIdx)
+		query = target.Slice(qIdx + 1, target.Len())
+	}
+	let headers: Map[String, String] = [:]
+	if req.authority.Len() > 0 && !edge_core.ContainsCtlOrCrLf(req.authority.Bytes()) {
+		headers.Set("host", req.authority)
+	}
+	var i: I64 = 0
+	for i < req.headers.Len() {
+		let h = req.headers[i]
+		let lk = h.name.ToAsciiLower()
+		if lk.Len() > 0 && !lk.StartsWith(":") && lk != "x-tls-client-cn" &&
+				!edge_core.ContainsCtlOrCrLf(h.name.Bytes()) &&
+				!edge_core.ContainsCtlOrCrLf(h.value.Bytes()) {
+			if headers.Has(lk) {
+				headers.Set(lk, headers.GetOr(lk, "") + ", " + h.value)
+			} else {
+				headers.Set(lk, h.value)
+			}
+		}
+		i += 1
+	}
+	let bodyCopy = List[U8].WithCapacity(req.body.Len())
+	if req.body.Len() > 0 {
+		bodyCopy.AppendSlice(req.body.AsSlice())
+	}
+	let method = if req.method.Len() > 0 {
+		req.method
+	} else {
+		"GET"
+	}
+	edge_core.EdgeRequest{
+		method: method
+		target: target
+		path: cleanPath
+		query: query
+		version: "HTTP/3"
+		headers: headers
+		body: bodyCopy
+		keepAlive: true
+		clientIp: if clientIp.Len() > 0 {
+			clientIp
+		} else {
+			"127.0.0.1"
+		}
+	}
+}
+
+/// Translates an `EdgeResponse` back into an RFC 9114 `quic.H3Response` on `streamId`,
+/// lowercasing header names for QPACK compliance and stripping forbidden HTTP/1.1 hop-by-hop headers.
+pub fun EdgeResponseToH3Response(streamId: U64, resp: edge_core.EdgeResponse) -> quic.H3Response {
+	let h3Headers: List[quic.QpackHeader] = []
+	for k in resp.headers.Keys() {
+		let lk = k.ToAsciiLower()
+		let v = resp.headers.GetOr(k, "")
+		if lk.Len() > 0 && !lk.StartsWith(":") && !IsForbiddenH3Header(lk) &&
+				!edge_core.ContainsCtlOrCrLf(k.Bytes()) && !edge_core.ContainsCtlOrCrLf(v.Bytes()) {
+			h3Headers.Push(quic.QpackHeader{ name: lk; value: v })
+		}
+	}
+	let bodyCopy = List[U8].WithCapacity(resp.body.Len())
+	if resp.body.Len() > 0 && resp.status != 204 && resp.status != 304 {
+		bodyCopy.AppendSlice(resp.body.AsSlice())
+	}
+	quic.H3Response{
+		streamId: streamId
+		status: resp.status
+		headers: h3Headers
+		body: bodyCopy
+	}
+}
+
+/// Dispatches a single Sans-IO `quic.H3Request` through `handle` using protocol `"h3"`.
+pub fun DispatchH3Request(
+	req: quic.H3Request,
+	clientIp: String,
+	handle: (edge_core.EdgeRequest, String) -> edge_core.EdgeResponse,
+) -> quic.H3Response {
+	let edgeReq = H3RequestToEdgeRequest(req, clientIp)
+	let edgeResp = handle(edgeReq, "h3")
+	EdgeResponseToH3Response(req.streamId, edgeResp)
+}
+
+/// Decoupled engine hooks passed into `H3Listener` so `lin_edge.tls` never imports `lin_edge.server`.
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub struct H3EngineHooks {
+	pub handleRequest: (edge_core.EdgeRequest, String) -> edge_core.EdgeResponse
+}
+
+/// Production UDP HTTP/3 listener backed by pure-Lin `lin-community/quic` (`quic.H3Server`).
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub struct H3Listener {
+	server: quic.H3Server
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+def H3Listener {
+	/// Binds UDP `listenAddr` (e.g. `"127.0.0.1:0"` or `"0.0.0.0:443"`) for HTTP/3 over QUIC v1.
+	/// Validates `quicCfg` fail-closed (0-RTT remains disabled unless anti-replay guard is installed).
+	pub fun Bind(
+		hooks: H3EngineHooks,
+		listenAddr: String,
+		quicCfg: quic.QuicConfig,
+	) -> H3Listener ! edge_core.EdgeError {
+		let h = hooks.handleRequest
+		let srv = match quic.H3Server.Bind(listenAddr, quicCfg, (req: quic.H3Request) => { DispatchH3Request(req, "127.0.0.1", h) }) {
+			.Ok(s) => s
+			.Err(e) => return .Err(edge_core.EdgeError.New(.Io, "H3Server bind failed: " + e.ToString()))
+		}
+		.Ok(H3Listener{ server: srv })
+	}
+
+	pub fun Port(self) -> U16 {
+		self.server.Port()
+	}
+
+	/// Returns an RFC 7838 `Alt-Svc` header advertising this listener's bound UDP port.
+	pub fun AltSvcHeader(self, maxAgeSec: I64) -> String {
+		BuildAltSvcHeader(self.server.Port() as I64, maxAgeSec)
+	}
+
+	pub fun StartBackground(self) {
+		self.server.StartBackground()
+	}
+
+	pub fun ServeLoop(self) {
+		self.server.ServeLoop()
+	}
+
+	pub fun Shutdown(self) {
+		self.server.Shutdown()
+	}
+}

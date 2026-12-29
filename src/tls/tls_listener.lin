@@ -385,6 +385,10 @@ fun HandleTlcpConnection(hooks: TlsEngineHooks, tcp0: net.TcpStream) {
 	tlcpStream.SetReadTimeout(time.Duration.FromMillis(10000))
 	tlcpStream.SetWriteTimeout(time.Duration.FromMillis(10000))
 
+	let peerClientCn = match tlcpStream.PeerSignCert() {
+		.Some(c) => c.subjectCn
+		.None => ""
+	}
 	let maxBody = hooks.configStore.Current().maxBodyBytes
 	let maxRxBytes = edge_core.MAX_REQUEST_LINE_BYTES + edge_core.MAX_HEADERS * 256 + maxBody * 2 + 8192
 	let rxBuf = List[U8].WithCapacity(4096)
@@ -414,7 +418,13 @@ fun HandleTlcpConnection(hooks: TlsEngineHooks, tcp0: net.TcpStream) {
 					rxBuf.Clear()
 					rxBuf.AppendSlice(next.AsSlice())
 				}
-				let resp = hooks.handleRequest(parsed.request, "tlcp")
+				let req = parsed.request
+				// Strip untrusted client-spoofed TLS identity header before stamping verified TLCP mTLS CN.
+				_ = req.headers.Delete("x-tls-client-cn")
+				if peerClientCn.Len() > 0 && !edge_core.ContainsCtlOrCrLf(peerClientCn.Bytes()) {
+					req.headers.Set("x-tls-client-cn", peerClientCn)
+				}
+				let resp = hooks.handleRequest(req, "tlcp")
 				let keepAlive = parsed.request.keepAlive && handled + 1 < edge_core.MAX_KEEPALIVE_REQUESTS
 				txBuf.Clear()
 				edge_core.SerializeHttp1ResponseInto(txBuf, resp, keepAlive, parsed.request.method == "HEAD")

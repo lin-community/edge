@@ -3,6 +3,8 @@
 
 @file:When(BuildTarget.IS_TEST)
 
+import quic
+import smart_http
 import std.testing
 
 fun MakeCompressible4KB() -> List[U8] {
@@ -149,5 +151,49 @@ pub fun BenchLinFnInvoke(b: ^testing.Bench) {
 	b.Iter { =>
 		let r = fns.Invoke("hello", req)
 		b.Keep(r.status)
+	}
+}
+
+@Bench
+pub fun BenchSmartHttpRadixDispatch(b: ^testing.Bench) {
+	let engine = match EdgeEngine.New(EdgeConfig.Default()) {
+		.Ok(e) => e
+		.Err(_) => return
+	}
+	let router = BuildEdgeRadixRouter(engine, "http/1.1")
+	let ctxBox = box smart_http.RequestCtx.New(1)
+	b.Iter { =>
+		_ = (*ctxBox).Reset()
+		(*ctxBox).SetRequestLine(.Get, "/healthz", "/healthz", "", .Http11)
+		(*ctxBox).SetFraming("edge.local", 0, false, true, false)
+		router.ServeHttp(var *ctxBox)
+		b.Keep((*ctxBox).StatusCode())
+	}
+}
+
+@Bench
+pub fun BenchH3EdgeTranslation(b: ^testing.Bench) {
+	let h3Req = quic.H3Request.Get("edge.local", "/healthz")
+	let engine = match EdgeEngine.New(EdgeConfig.Default()) {
+		.Ok(e) => e
+		.Err(_) => return
+	}
+	b.Iter { =>
+		let resp = DispatchH3Request(h3Req, "127.0.0.1", (req, proto) => engine.HandleRequestWithProto(req, proto))
+		b.Keep(resp.status)
+	}
+}
+
+@Bench
+pub fun BenchRenderZeroCdnDashboard(b: ^testing.Bench) {
+	let cache = match CdnCache.New(65536) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+	let stats = cache.Stats()
+	let nonce = GenerateDashboardNonce()
+	b.Iter { =>
+		let html = RenderEdgeDashboardHtmlWithNonce(.Dark, nonce, 1, 1, stats, [], [])
+		b.Keep(html.Len())
 	}
 }

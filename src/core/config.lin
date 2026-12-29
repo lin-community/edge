@@ -64,6 +64,9 @@ pub struct EdgeConfig {
 	pub maxGrpcFrameBytes: I64 = DEFAULT_MAX_GRPC_FRAME_BYTES
 	pub wsIdleTimeoutMs: I64 = 15000
 	pub wsMaxRelayBytes: I64 = 16_777_216
+	pub maxKeepAliveRequests: I64 = 0
+	pub h3ListenAddr: String = ""
+	pub h3AltSvc: String = ""
 	pub serviceName: String = "lin-edge"
 	pub upstreams: List[UpstreamPoolConfig] = []
 	pub routes: List[RouteRule] = []
@@ -72,6 +75,18 @@ pub struct EdgeConfig {
 def EdgeConfig {
 	pub fun Default() -> EdgeConfig {
 		EdgeConfig{}
+	}
+
+	/// Builds a standards-compliant RFC 7838 / RFC 9114 `Alt-Svc` header value
+	/// (e.g. `h3=":443"; ma=86400`).
+	pub fun DefaultAltSvc(port: I64, maxAgeSec: I64) -> String {
+		let p = if port >= 1 && port <= 65535 {
+			port
+		} else {
+			443
+		}
+		let ma = if maxAgeSec >= 0 { maxAgeSec } else { 86400 }
+		"h3=\":" + p.ToString() + "\"; ma=" + ma.ToString()
 	}
 
 	/// Validates bounds and SSRF policy across every configured upstream target.
@@ -87,6 +102,12 @@ def EdgeConfig {
 		}
 		if self.rateLimitPerSec < 1 || self.rateLimitMaxKeys < 1 {
 			return .Err(EdgeError.New(.ConfigError, "rate limit config must be >= 1"))
+		}
+		if self.maxKeepAliveRequests < 0 {
+			return .Err(EdgeError.New(.ConfigError, "maxKeepAliveRequests must be >= 0"))
+		}
+		if self.h3AltSvc.Len() > 0 && ContainsCtlOrCrLf(self.h3AltSvc.Bytes()) {
+			return .Err(EdgeError.New(.ConfigError, "h3AltSvc contains illegal control/CRLF characters"))
 		}
 		var ui: I64 = 0
 		for ui < self.upstreams.Len() {
@@ -118,6 +139,11 @@ pub fun ParseEdgeConfigToml(src: String) -> EdgeConfig ! EdgeError {
 	var cfg = EdgeConfig.Default()
 	cfg.listenAddr = doc.GetStringOr("server.listen", cfg.listenAddr)
 	cfg.staticDir = doc.GetStringOr("server.static_dir", cfg.staticDir)
+	if let .Some(v) = doc.GetPath("server.max_keepalive_requests") {
+		cfg.maxKeepAliveRequests = v.AsIntOr(cfg.maxKeepAliveRequests)
+	}
+	cfg.h3ListenAddr = doc.GetStringOr("http3.listen", cfg.h3ListenAddr)
+	cfg.h3AltSvc = doc.GetStringOr("http3.alt_svc", cfg.h3AltSvc)
 	if let .Some(b) = doc.GetPath("security.allow_loopback_upstreams") {
 		cfg.allowLoopbackUpstreams = b.AsBoolOr(false)
 	}

@@ -21,6 +21,8 @@ import lin_edge.server as edge_server
 import lin_edge.tls as edge_tls
 import loom_ui
 import nacos
+import quic
+import smart_http
 import std.net
 import tls
 
@@ -321,6 +323,26 @@ pub fun IsValidAcmeToken(token: String) -> Bool {
 	edge_tls.IsValidAcmeToken(token)
 }
 
+pub fun BuildAltSvcHeader(port: I64, maxAgeSec: I64) -> String {
+	edge_tls.BuildAltSvcHeader(port, maxAgeSec)
+}
+
+pub fun H3RequestToEdgeRequest(req: quic.H3Request, clientIp: String) -> EdgeRequest {
+	edge_tls.H3RequestToEdgeRequest(req, clientIp)
+}
+
+pub fun EdgeResponseToH3Response(streamId: U64, resp: EdgeResponse) -> quic.H3Response {
+	edge_tls.EdgeResponseToH3Response(streamId, resp)
+}
+
+pub fun DispatchH3Request(
+	req: quic.H3Request,
+	clientIp: String,
+	handle: (EdgeRequest, String) -> EdgeResponse,
+) -> quic.H3Response {
+	edge_tls.DispatchH3Request(req, clientIp, handle)
+}
+
 // --- ops ---
 pub const DEFAULT_MAX_RETAINED_SPANS: I64 = edge_ops.DEFAULT_MAX_RETAINED_SPANS
 
@@ -330,6 +352,42 @@ pub type EdgeMetrics = edge_ops.EdgeMetrics
 
 pub fun NormalizeRouteLabel(routeLabel: String) -> String {
 	edge_ops.NormalizeRouteLabel(routeLabel)
+}
+
+pub fun GenerateDashboardNonce() -> String {
+	edge_ops.GenerateDashboardNonce()
+}
+
+pub fun BuildDashboardCspHeader(nonce: String) -> String {
+	edge_ops.BuildDashboardCspHeader(nonce)
+}
+
+pub fun SanitizeDashboardSvg(rawSvg: String) -> String {
+	edge_ops.SanitizeDashboardSvg(rawSvg)
+}
+
+pub fun RenderEdgeIconSvg(name: String, size: I64, color: String) -> String {
+	edge_ops.RenderEdgeIconSvg(name, size, color)
+}
+
+pub fun RenderCacheTelemetryChartSvg(theme: loom_ui.ThemeMode, cacheStats: CacheStats) -> String {
+	edge_ops.RenderCacheTelemetryChartSvg(theme, cacheStats)
+}
+
+pub fun RenderUpstreamTrafficChartSvg(theme: loom_ui.ThemeMode, upstreams: List[UpstreamNodeStats]) -> String {
+	edge_ops.RenderUpstreamTrafficChartSvg(theme, upstreams)
+}
+
+pub fun RenderEdgeDashboardHtmlWithNonce(
+	theme: loom_ui.ThemeMode,
+	nonce: String,
+	configEpoch: I64,
+	certEpoch: I64,
+	cacheStats: CacheStats,
+	upstreams: List[UpstreamNodeStats],
+	fnStats: List[FnStats],
+) -> String {
+	edge_ops.RenderEdgeDashboardHtmlWithNonce(theme, nonce, configEpoch, certEpoch, cacheStats, upstreams, fnStats)
 }
 
 pub fun RenderEdgeDashboardHtml(
@@ -345,3 +403,24 @@ pub fun RenderEdgeDashboardHtml(
 
 // --- server ---
 pub type EdgeEngine = edge_server.EdgeEngine
+pub type SmartEdgeHandler = edge_server.SmartEdgeHandler
+
+pub fun BuildEdgeHttpLimits(cfg: EdgeConfig) -> smart_http.HttpLimits {
+	edge_server.BuildEdgeHttpLimits(cfg)
+}
+
+pub fun BuildEdgeHttpServerConfig(cfg: EdgeConfig) -> smart_http.HttpServerConfig {
+	edge_server.BuildEdgeHttpServerConfig(cfg)
+}
+
+pub fun BuildEdgeRadixRouter(engine: EdgeEngine, protocol: String) -> smart_http.RadixRouter {
+	edge_server.BuildEdgeRadixRouter(engine, protocol)
+}
+
+pub fun RequestCtxToEdgeRequest(ctx: smart_http.RequestCtx) -> EdgeRequest {
+	edge_server.RequestCtxToEdgeRequest(ctx)
+}
+
+pub fun WriteEdgeResponseToCtx(var ctx: smart_http.RequestCtx, resp: EdgeResponse) {
+	edge_server.WriteEdgeResponseToCtx(var ctx, resp)
+}

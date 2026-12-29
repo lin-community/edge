@@ -3,6 +3,7 @@
 
 import core.atomic
 import loom_ui
+import quic
 import resilience
 import std.fs
 import std.net
@@ -144,6 +145,9 @@ def EdgeEngine {
 		// 1. Built-in health, ACME HTTP-01, Prometheus /metrics, and loom-ui /_edge/dashboard.
 		if req.path == "/healthz" {
 			let r = edge_core.EdgeResponse.Json(200, #"{"status":"ok","service":"lin-edge"}"#)
+			if cfg.h3AltSvc.Len() > 0 && protocol != "h3" {
+				r.headers.Set("Alt-Svc", cfg.h3AltSvc)
+			}
 			if trace.outboundTraceparent.Len() > 0 {
 				r.headers.Set("traceparent", trace.outboundTraceparent)
 			}
@@ -187,8 +191,10 @@ def EdgeEngine {
 					}
 				}
 			}
-			let html = edge_ops.RenderEdgeDashboardHtml(
+			let cspNonce = edge_ops.GenerateDashboardNonce()
+			let html = edge_ops.RenderEdgeDashboardHtmlWithNonce(
 				theme,
+				cspNonce,
 				self.configStore.Epoch(),
 				self.certs.Epoch(),
 				self.cache.Stats(),
@@ -196,6 +202,12 @@ def EdgeEngine {
 				self.fns.ListStats(),
 			)
 			let resp = edge_core.EdgeResponse.Html(200, html)
+			resp.headers.Set("Content-Security-Policy", edge_ops.BuildDashboardCspHeader(cspNonce))
+			resp.headers.Set("X-Frame-Options", "DENY")
+			resp.headers.Set("Referrer-Policy", "no-referrer")
+			if cfg.h3AltSvc.Len() > 0 && protocol != "h3" {
+				resp.headers.Set("Alt-Svc", cfg.h3AltSvc)
+			}
 			let out = edge_cache.MaybeCompressResponse(resp, req.Header("accept-encoding"), cfg.compressMinBytes)
 			if trace.outboundTraceparent.Len() > 0 {
 				out.headers.Set("traceparent", trace.outboundTraceparent)
@@ -218,6 +230,9 @@ def EdgeEngine {
 			let fnName = req.path.Slice(4, req.path.Len())
 			self.metrics.fnCallsTotal.Inc()
 			let fnResp = self.fns.Invoke(fnName, req)
+			if cfg.h3AltSvc.Len() > 0 && protocol != "h3" && !fnResp.headers.Has("Alt-Svc") {
+				fnResp.headers.Set("Alt-Svc", cfg.h3AltSvc)
+			}
 			let out = edge_cache.MaybeCompressResponse(fnResp, req.Header("accept-encoding"), cfg.compressMinBytes)
 			if trace.outboundTraceparent.Len() > 0 {
 				out.headers.Set("traceparent", trace.outboundTraceparent)
@@ -271,6 +286,9 @@ def EdgeEngine {
 			resp
 		} else {
 			edge_cache.MaybeCompressResponse(resp, req.Header("accept-encoding"), cfg.compressMinBytes)
+		}
+		if cfg.h3AltSvc.Len() > 0 && protocol != "h3" && !finalResp.headers.Has("Alt-Svc") {
+			finalResp.headers.Set("Alt-Svc", cfg.h3AltSvc)
 		}
 		if trace.outboundTraceparent.Len() > 0 {
 			finalResp.headers.Set("traceparent", trace.outboundTraceparent)
@@ -823,6 +841,48 @@ def EdgeTlcpServer {
 
 	pub fun Port(self) -> U16 {
 		self.inner.Port()
+	}
+
+	pub fun StartBackground(self) {
+		self.inner.StartBackground()
+	}
+
+	pub fun ServeLoop(self) {
+		self.inner.ServeLoop()
+	}
+
+	pub fun Shutdown(self) {
+		self.inner.Shutdown()
+	}
+}
+
+/// Production UDP HTTP/3 over QUIC v1 listener bound to an `EdgeEngine`.
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub struct EdgeH3Server {
+	inner: edge_tls.H3Listener
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+def EdgeH3Server {
+	pub fun Bind(
+		engine: EdgeEngine,
+		listenAddr: String,
+		quicCfg: quic.QuicConfig,
+	) -> EdgeH3Server ! edge_core.EdgeError {
+		let eng = engine
+		let hooks = edge_tls.H3EngineHooks{
+			handleRequest: (req: edge_core.EdgeRequest, proto: String) => eng.HandleRequestWithProto(req, proto)
+		}
+		let ln = try edge_tls.H3Listener.Bind(hooks, listenAddr, quicCfg)
+		.Ok(EdgeH3Server{ inner: ln })
+	}
+
+	pub fun Port(self) -> U16 {
+		self.inner.Port()
+	}
+
+	pub fun AltSvcHeader(self, maxAgeSec: I64) -> String {
+		self.inner.AltSvcHeader(maxAgeSec)
 	}
 
 	pub fun StartBackground(self) {

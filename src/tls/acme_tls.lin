@@ -292,6 +292,14 @@ def CertManager {
 		if srvCfg.requireClientAuth && srvCfg.clientCas.Len() == 0 {
 			return .Err(edge_core.EdgeError.New(.ConfigError, "TLCP requireClientAuth requires at least one client CA"))
 		}
+		// Enforce GM/T 0024-2014 dual-certificate X.509 DER structure, SM2 public keys,
+		// and signing (digitalSignature) vs encryption (keyEncipherment/dataEncipherment) KeyUsage separation.
+		let dualChain: List[List[U8]] = [srvCfg.signCertDer, srvCfg.encCertDer]
+		let emptyRoots: List[List[U8]] = []
+		match tlcp.VerifyDualCertChainAt(dualChain, emptyRoots, "", 0, true, tlcp.TlcpLimits.Default()) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(edge_core.EdgeError.New(.ConfigError, "invalid TLCP dual-cert bundle: " + e.ToString()))
+		}
 		let signFp = "sha256:" + encoding.HexEncode(crypto.Sha256(srvCfg.signCertDer.AsSlice()).AsSlice())
 		let encFp = "sha256:" + encoding.HexEncode(crypto.Sha256(srvCfg.encCertDer.AsSlice()).AsSlice())
 		self.lock.Lock()

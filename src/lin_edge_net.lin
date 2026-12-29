@@ -8,7 +8,11 @@ import lin_edge.tls as edge_tls
 pub type TlsEngineHooks = edge_tls.TlsEngineHooks
 pub type Tls13Listener = edge_tls.Tls13Listener
 pub type TlcpListener = edge_tls.TlcpListener
+pub type H3EngineHooks = edge_tls.H3EngineHooks
+pub type H3Listener = edge_tls.H3Listener
 
 pub type EdgeServer = edge_server.EdgeServer
 pub type EdgeTlsServer = edge_server.EdgeTlsServer
 pub type EdgeTlcpServer = edge_server.EdgeTlcpServer
+pub type EdgeH3Server = edge_server.EdgeH3Server
+pub type SmartEdgeServer = edge_server.SmartEdgeServer
