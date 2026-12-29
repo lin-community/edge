@@ -8,6 +8,8 @@ import std.net
 import std.strings
 import std.time
 import tls
+import lin_edge.core as edge_core
+import lin_edge.routing as edge_routing
 
 /// Safety and resource limits for WebSocket reverse-proxy tunnels.
 pub struct WebSocketProxyLimits {
@@ -29,7 +31,7 @@ def WebSocketProxyLimits {
 
 /// Returns `true` if `req` is an HTTP/1.1 WebSocket upgrade handshake (`GET` + `Upgrade: websocket`
 /// + `Connection` containing `"upgrade"`).
-pub fun IsWebSocketUpgradeRequest(req: EdgeRequest) -> Bool {
+pub fun IsWebSocketUpgradeRequest(req: edge_core.EdgeRequest) -> Bool {
 	if req.method != "GET" {
 		return false
 	}
@@ -43,30 +45,30 @@ pub fun IsWebSocketUpgradeRequest(req: EdgeRequest) -> Bool {
 
 /// Strictly validates RFC 6455 §4.1 client upgrade headers (`Sec-WebSocket-Key` = 16 random bytes
 /// Base64-encoded as 24 chars, `Sec-WebSocket-Version` = `"13"`, no CTL/CRLF injection).
-pub fun ValidateWebSocketUpgrade(req: EdgeRequest) -> Unit ! EdgeError {
+pub fun ValidateWebSocketUpgrade(req: edge_core.EdgeRequest) -> Unit ! edge_core.EdgeError {
 	if !IsWebSocketUpgradeRequest(req) {
-		return .Err(EdgeError.New(.BadRequest, "not a WebSocket upgrade request"))
+		return .Err(edge_core.EdgeError.New(.BadRequest, "not a WebSocket upgrade request"))
 	}
 	let key = req.Header("sec-websocket-key").Trim()
-	if key.Len() != 24 || ContainsCtlOrCrLf(key.Bytes()) {
-		return .Err(EdgeError.New(.BadRequest, "invalid Sec-WebSocket-Key length or characters"))
+	if key.Len() != 24 || edge_core.ContainsCtlOrCrLf(key.Bytes()) {
+		return .Err(edge_core.EdgeError.New(.BadRequest, "invalid Sec-WebSocket-Key length or characters"))
 	}
 	let decoded = match encoding.Base64Decode(key) {
 		.Ok(bs) => bs
-		.Err(_) => return .Err(EdgeError.New(.BadRequest, "Sec-WebSocket-Key is not valid base64"))
+		.Err(_) => return .Err(edge_core.EdgeError.New(.BadRequest, "Sec-WebSocket-Key is not valid base64"))
 	}
 	if decoded.Len() != 16 {
-		return .Err(EdgeError.New(.BadRequest, "Sec-WebSocket-Key must decode to exactly 16 bytes"))
+		return .Err(edge_core.EdgeError.New(.BadRequest, "Sec-WebSocket-Key must decode to exactly 16 bytes"))
 	}
 	let ver = req.Header("sec-websocket-version").Trim()
 	if ver != "13" {
-		return .Err(EdgeError.New(.BadRequest, "unsupported Sec-WebSocket-Version (expected 13)"))
+		return .Err(edge_core.EdgeError.New(.BadRequest, "unsupported Sec-WebSocket-Version (expected 13)"))
 	}
 	.Ok(.())
 }
 
 /// Validates an RFC 6455 WebSocket frame header's declared payload length against `maxFrameBytes`.
-pub fun ValidateWsFrameHeader(buf: Slice[U8], maxFrameBytes: I64) -> Unit ! EdgeError {
+pub fun ValidateWsFrameHeader(buf: Slice[U8], maxFrameBytes: I64) -> Unit ! edge_core.EdgeError {
 	if buf.Len() < 2 {
 		return .Ok(.())
 	}
@@ -83,13 +85,13 @@ pub fun ValidateWsFrameHeader(buf: Slice[U8], maxFrameBytes: I64) -> Unit ! Edge
 		}
 		// Reject MSB set (RFC 6455 §5.2 forbids 64-bit lengths with MSB=1).
 		if (buf[2] & 0x80u8) != 0u8 {
-			return .Err(EdgeError.New(.BadRequest, "invalid 64-bit WebSocket frame length (MSB set)"))
+			return .Err(edge_core.EdgeError.New(.BadRequest, "invalid 64-bit WebSocket frame length (MSB set)"))
 		}
 		var acc: I64 = 0
 		var i: I64 = 2
 		for i < 10 {
 			if acc > (0x7FFFFFFFFFFFFFFF >> 8) {
-				return .Err(EdgeError.New(.PayloadTooLarge, "WebSocket frame length overflow"))
+				return .Err(edge_core.EdgeError.New(.PayloadTooLarge, "WebSocket frame length overflow"))
 			}
 			acc = (acc << 8) | (buf[i] as I64)
 			i += 1
@@ -97,7 +99,7 @@ pub fun ValidateWsFrameHeader(buf: Slice[U8], maxFrameBytes: I64) -> Unit ! Edge
 		payloadLen = acc
 	}
 	if payloadLen > maxFrameBytes {
-		return .Err(EdgeError.New(.PayloadTooLarge, "WebSocket frame payload exceeds maxFrameBytes"))
+		return .Err(edge_core.EdgeError.New(.PayloadTooLarge, "WebSocket frame payload exceeds maxFrameBytes"))
 	}
 	.Ok(.())
 }
@@ -105,7 +107,7 @@ pub fun ValidateWsFrameHeader(buf: Slice[U8], maxFrameBytes: I64) -> Unit ! Edge
 /// Builds an outbound HTTP/1.1 WebSocket Upgrade request for `upstreamHostPort`, preserving
 /// required RFC 6455 headers, stripping unrelated hop-by-hop headers, and forwarding `traceparent`.
 pub fun BuildWebSocketUpstreamRequest(
-	req: EdgeRequest,
+	req: edge_core.EdgeRequest,
 	upstreamHostPort: String,
 	traceparent: String,
 	forwardedProto: String,
@@ -126,7 +128,7 @@ pub fun BuildWebSocketUpstreamRequest(
 
 	var xff = req.clientIp
 	for k in req.headers.Keys() {
-		if k == "host" || k == "content-length" || IsHopByHopHeader(k) ||
+		if k == "host" || k == "content-length" || edge_routing.IsHopByHopHeader(k) ||
 				k == "sec-websocket-key" || k == "sec-websocket-version" ||
 				(traceparent.Len() > 0 && k == "traceparent") {
 			continue
@@ -143,7 +145,7 @@ pub fun BuildWebSocketUpstreamRequest(
 		sb.Append(v)
 		sb.Append("\r\n")
 	}
-	if traceparent.Len() > 0 && !ContainsCtlOrCrLf(traceparent.Bytes()) {
+	if traceparent.Len() > 0 && !edge_core.ContainsCtlOrCrLf(traceparent.Bytes()) {
 		sb.Append("traceparent: ")
 		sb.Append(traceparent)
 		sb.Append("\r\n")
@@ -172,43 +174,43 @@ struct WsHandshakeHead {
 }
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-fun ReadWsUpstreamHandshake(var upConn: net.TcpStream, maxHeaderBytes: I64) -> WsHandshakeHead ! EdgeError {
+fun ReadWsUpstreamHandshake(var upConn: net.TcpStream, maxHeaderBytes: I64) -> WsHandshakeHead ! edge_core.EdgeError {
 	let buf = List[U8].WithCapacity(512)
 	let delim = "\r\n\r\n".Bytes()
 	var hdrEnd: I64 = -1
 	for hdrEnd < 0 {
 		let rem = maxHeaderBytes - buf.Len()
 		if rem <= 0 {
-			return .Err(EdgeError.New(.UpstreamError, "WebSocket upstream handshake headers exceed limit"))
+			return .Err(edge_core.EdgeError.New(.UpstreamError, "WebSocket upstream handshake headers exceed limit"))
 		}
 		let toRead = if rem > 4096 { 4096 } else { rem }
 		match upConn.Read(buf, toRead) {
 			.Ok(n) => {
 				if n == 0 {
-					return .Err(EdgeError.New(.UpstreamError, "WebSocket upstream EOF before 101 headers"))
+					return .Err(edge_core.EdgeError.New(.UpstreamError, "WebSocket upstream EOF before 101 headers"))
 				}
 			}
-			.Err(e) => return .Err(EdgeError.New(.UpstreamError, "WebSocket upstream read failed: " + e.ToString()))
+			.Err(e) => return .Err(edge_core.EdgeError.New(.UpstreamError, "WebSocket upstream read failed: " + e.ToString()))
 		}
 		hdrEnd = bytes.FindBytesSlice(buf.AsSlice(), delim)
 	}
-	let lineEnd = FindCrlfFrom(buf.AsSlice(), 0)
+	let lineEnd = edge_core.FindCrlfFrom(buf.AsSlice(), 0)
 	if lineEnd <= 0 {
-		return .Err(EdgeError.New(.UpstreamError, "malformed WebSocket upstream status line"))
+		return .Err(edge_core.EdgeError.New(.UpstreamError, "malformed WebSocket upstream status line"))
 	}
 	let statusLine = String.FromBytes(buf.AsSlice()[0..lineEnd])
 	let sp1 = match statusLine.IndexOf(" ") {
 		.Some(i) => i
-		.None => return .Err(EdgeError.New(.UpstreamError, "malformed WebSocket upstream status line"))
+		.None => return .Err(edge_core.EdgeError.New(.UpstreamError, "malformed WebSocket upstream status line"))
 	}
 	let rest = statusLine.Slice(sp1 + 1, statusLine.Len())
 	let codeStr = match rest.IndexOf(" ") {
 		.Some(i) => rest.Slice(0, i)
 		.None => rest
 	}
-	let status = match ParseStrictDecimalI64(codeStr) {
+	let status = match edge_core.ParseStrictDecimalI64(codeStr) {
 		.Some(c) => c
-		.None => return .Err(EdgeError.New(.UpstreamError, "invalid WebSocket upstream status code"))
+		.None => return .Err(edge_core.EdgeError.New(.UpstreamError, "invalid WebSocket upstream status code"))
 	}
 	let headLen = hdrEnd + 4
 	let headerWire = List[U8].WithCapacity(headLen)
@@ -227,30 +229,30 @@ fun ReadWsUpstreamHandshake(var upConn: net.TcpStream, maxHeaderBytes: I64) -> W
 pub fun ProxyWebSocketOverTcp(
 	var clientConn: net.TcpStream,
 	initialClientBytes: Slice[U8],
-	pool: UpstreamPool,
-	req: EdgeRequest,
+	pool: edge_routing.UpstreamPool,
+	req: edge_core.EdgeRequest,
 	limits: WebSocketProxyLimits,
 	traceparent: String,
-) -> I64 ! EdgeError {
+) -> I64 ! edge_core.EdgeError {
 	try ValidateWebSocketUpgrade(req)
 	let picked = match pool.PickNodeTarget() {
 		.Some(p) => p
-		.None => return .Err(EdgeError.New(.UpstreamError, "no healthy upstream targets for WebSocket"))
+		.None => return .Err(edge_core.EdgeError.New(.UpstreamError, "no healthy upstream targets for WebSocket"))
 	}
-	try ValidateUpstreamHost(picked.0, pool.AllowLoopback())
+	try edge_core.ValidateUpstreamHost(picked.0, pool.AllowLoopback())
 	let addrStr = picked.1
 	let addr = match net.SocketAddr.Parse(addrStr) {
 		.Some(a) => a
 		.None => {
 			pool.FinishNodeTarget(addrStr, false)
-			return .Err(EdgeError.New(.UpstreamError, "invalid WebSocket upstream addr"))
+			return .Err(edge_core.EdgeError.New(.UpstreamError, "invalid WebSocket upstream addr"))
 		}
 	}
 	var upConn = match net.TcpStream.Connect(addr) {
 		.Ok(s) => s
 		.Err(e) => {
 			pool.FinishNodeTarget(addrStr, false)
-			return .Err(EdgeError.New(.UpstreamError, "WebSocket upstream connect failed: " + e.ToString()))
+			return .Err(edge_core.EdgeError.New(.UpstreamError, "WebSocket upstream connect failed: " + e.ToString()))
 		}
 	}
 	defer upConn.Close()
@@ -267,7 +269,7 @@ pub fun ProxyWebSocketOverTcp(
 	let upReqWire = BuildWebSocketUpstreamRequest(req, addrStr, traceparent, "http")
 	if !WriteAllTcp(var upConn, upReqWire.AsSlice()) {
 		pool.FinishNodeTarget(addrStr, false)
-		return .Err(EdgeError.New(.UpstreamError, "failed writing WebSocket upgrade request to upstream"))
+		return .Err(edge_core.EdgeError.New(.UpstreamError, "failed writing WebSocket upgrade request to upstream"))
 	}
 	let hs = match ReadWsUpstreamHandshake(var upConn, 32768) {
 		.Ok(h) => h
@@ -278,7 +280,7 @@ pub fun ProxyWebSocketOverTcp(
 	}
 	if !WriteAllTcp(var clientConn, hs.headerWire.AsSlice()) {
 		pool.FinishNodeTarget(addrStr, false)
-		return .Err(EdgeError.New(.Io, "failed writing WebSocket upgrade response to client"))
+		return .Err(edge_core.EdgeError.New(.Io, "failed writing WebSocket upgrade response to client"))
 	}
 	if hs.status != 101 {
 		pool.FinishNodeTarget(addrStr, hs.status < 500)
@@ -396,30 +398,30 @@ pub fun ProxyWebSocketOverTcp(
 pub fun ProxyWebSocketOverTls(
 	var clientTls: tls.TlsStream,
 	initialClientBytes: Slice[U8],
-	pool: UpstreamPool,
-	req: EdgeRequest,
+	pool: edge_routing.UpstreamPool,
+	req: edge_core.EdgeRequest,
 	limits: WebSocketProxyLimits,
 	traceparent: String,
-) -> I64 ! EdgeError {
+) -> I64 ! edge_core.EdgeError {
 	try ValidateWebSocketUpgrade(req)
 	let picked = match pool.PickNodeTarget() {
 		.Some(p) => p
-		.None => return .Err(EdgeError.New(.UpstreamError, "no healthy upstream targets for WebSocket"))
+		.None => return .Err(edge_core.EdgeError.New(.UpstreamError, "no healthy upstream targets for WebSocket"))
 	}
-	try ValidateUpstreamHost(picked.0, pool.AllowLoopback())
+	try edge_core.ValidateUpstreamHost(picked.0, pool.AllowLoopback())
 	let addrStr = picked.1
 	let addr = match net.SocketAddr.Parse(addrStr) {
 		.Some(a) => a
 		.None => {
 			pool.FinishNodeTarget(addrStr, false)
-			return .Err(EdgeError.New(.UpstreamError, "invalid WebSocket upstream addr"))
+			return .Err(edge_core.EdgeError.New(.UpstreamError, "invalid WebSocket upstream addr"))
 		}
 	}
 	var upConn = match net.TcpStream.Connect(addr) {
 		.Ok(s) => s
 		.Err(e) => {
 			pool.FinishNodeTarget(addrStr, false)
-			return .Err(EdgeError.New(.UpstreamError, "WebSocket upstream connect failed: " + e.ToString()))
+			return .Err(edge_core.EdgeError.New(.UpstreamError, "WebSocket upstream connect failed: " + e.ToString()))
 		}
 	}
 	defer upConn.Close()
@@ -436,7 +438,7 @@ pub fun ProxyWebSocketOverTls(
 	let upReqWire = BuildWebSocketUpstreamRequest(req, addrStr, traceparent, "https")
 	if !WriteAllTcp(var upConn, upReqWire.AsSlice()) {
 		pool.FinishNodeTarget(addrStr, false)
-		return .Err(EdgeError.New(.UpstreamError, "failed writing WebSocket upgrade request to upstream"))
+		return .Err(edge_core.EdgeError.New(.UpstreamError, "failed writing WebSocket upgrade request to upstream"))
 	}
 	let hs = match ReadWsUpstreamHandshake(var upConn, 32768) {
 		.Ok(h) => h
@@ -449,7 +451,7 @@ pub fun ProxyWebSocketOverTls(
 		.Ok(_) => {}
 		.Err(_) => {
 			pool.FinishNodeTarget(addrStr, false)
-			return .Err(EdgeError.New(.Io, "failed writing WebSocket response over TLS"))
+			return .Err(edge_core.EdgeError.New(.Io, "failed writing WebSocket response over TLS"))
 		}
 	}
 	if hs.status != 101 {

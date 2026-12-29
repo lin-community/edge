@@ -25,6 +25,23 @@ fun ReadHttpFromTcp(var conn: net.TcpStream, maxBytes: I64) -> List[U8] {
 	buf
 }
 
+fun WriteAllTcp(var stream: net.TcpStream, data: Slice[U8]) -> Bool {
+	var pos: I64 = 0
+	let n = data.Len()
+	for pos < n {
+		match stream.Write(data[pos..n]) {
+			.Ok(w) => {
+				if w <= 0 {
+					return false
+				}
+				pos += w
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 @Test
 fun TestV02Tls13AndMtlsTerminationWithCertHotSwap(t: ^testing.Test) {

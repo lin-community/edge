@@ -1,19 +1,20 @@
 //! Fast zero-allocation HTTP route table supporting exact, longest-prefix, and wildcard matching.
 
 import std.strings
+import lin_edge.core as edge_core
 
 /// Compiled route table for fast O(1) exact and longest-prefix matching.
 pub struct RouteTable {
-	exact: Map[String, RouteRule]
-	prefixes: List[RouteRule]
-	wildcards: List[RouteRule]
+	exact: Map[String, edge_core.RouteRule]
+	prefixes: List[edge_core.RouteRule]
+	wildcards: List[edge_core.RouteRule]
 }
 
 def RouteTable {
-	pub fun Build(rules: List[RouteRule]) -> RouteTable {
-		let exact: Map[String, RouteRule] = [:]
-		let prefixes: List[RouteRule] = []
-		let wildcards: List[RouteRule] = []
+	pub fun Build(rules: List[edge_core.RouteRule]) -> RouteTable {
+		let exact: Map[String, edge_core.RouteRule] = [:]
+		let prefixes: List[edge_core.RouteRule] = []
+		let wildcards: List[edge_core.RouteRule] = []
 		var i: I64 = 0
 		for i < rules.Len() {
 			let r = rules[i]
@@ -40,7 +41,7 @@ def RouteTable {
 	}
 
 	/// Matches `path` in priority order: Exact -> Longest Prefix -> Wildcard.
-	pub fun Match(self, path: String) -> ?RouteRule {
+	pub fun Match(self, path: String) -> ?edge_core.RouteRule {
 		if let .Some(hit) = self.exact.Get(path) {
 			return .Some(hit)
 		}

@@ -6,6 +6,7 @@ import std.encoding
 import std.strings
 import tlcp
 import tls
+import lin_edge.core as edge_core
 
 /// Validates an ACME HTTP-01 token strictly against `[A-Za-z0-9_-]{1,128}`.
 pub fun IsValidAcmeToken(token: String) -> Bool {
@@ -39,7 +40,7 @@ struct AcmeStoreState {
 /// Thread-safe ACME HTTP-01 token store serving `/.well-known/acme-challenge/<token>`.
 pub struct AcmeChallengeStore {
 	state: ^AcmeStoreState
-	lock: EdgeLock
+	lock: edge_core.EdgeLock
 }
 
 def AcmeChallengeStore {
@@ -49,17 +50,17 @@ def AcmeChallengeStore {
 				entries: [:]
 				maxEntries: if maxEntries < 16 { 16 } else { maxEntries }
 			}
-			lock: EdgeLock.New()
+			lock: edge_core.EdgeLock.New()
 		}
 	}
 
 	/// Registers a short-lived ACME HTTP-01 challenge response with TTL expiration.
-	pub fun Put(self, token: String, keyAuth: String, ttlMs: I64, nowMs: I64) -> Unit ! EdgeError {
+	pub fun Put(self, token: String, keyAuth: String, ttlMs: I64, nowMs: I64) -> Unit ! edge_core.EdgeError {
 		if !IsValidAcmeToken(token) {
-			return .Err(EdgeError.New(.BadRequest, "invalid ACME token characters"))
+			return .Err(edge_core.EdgeError.New(.BadRequest, "invalid ACME token characters"))
 		}
-		if keyAuth.Len() == 0 || keyAuth.Len() > 512 || ContainsCtlOrCrLf(keyAuth.Bytes()) {
-			return .Err(EdgeError.New(.BadRequest, "invalid ACME key authorization"))
+		if keyAuth.Len() == 0 || keyAuth.Len() > 512 || edge_core.ContainsCtlOrCrLf(keyAuth.Bytes()) {
+			return .Err(edge_core.EdgeError.New(.BadRequest, "invalid ACME key authorization"))
 		}
 		self.lock.Lock()
 		defer self.lock.Unlock()
@@ -75,7 +76,7 @@ def AcmeChallengeStore {
 			}
 		}
 		if (*st).entries.Len() >= (*st).maxEntries && !(*st).entries.Has(token) {
-			return .Err(EdgeError.New(.PayloadTooLarge, "ACME challenge store capacity reached"))
+			return .Err(edge_core.EdgeError.New(.PayloadTooLarge, "ACME challenge store capacity reached"))
 		}
 		(*st).entries.Set(token, AcmeEntry{ keyAuth: keyAuth; expiresAtMs: nowMs + ttlMs })
 		.Ok(.())
@@ -149,7 +150,7 @@ struct CertManagerState {
 /// (GM/T 0024 dual-certificate TLCP 1.1) listeners.
 pub struct CertManager {
 	state: ^CertManagerState
-	lock: EdgeLock
+	lock: edge_core.EdgeLock
 }
 
 def CertManager {
@@ -161,7 +162,7 @@ def CertManager {
 				activeTls13: .None
 				activeTlcp: .None
 			}
-			lock: EdgeLock.New()
+			lock: edge_core.EdgeLock.New()
 		}
 	}
 
@@ -174,13 +175,13 @@ def CertManager {
 		certFingerprint: String,
 		encCertFingerprint: String,
 		notAfterUnix: I64,
-	) -> CertBundle ! EdgeError {
+	) -> CertBundle ! edge_core.EdgeError {
 		let d = domain.Trim().ToAsciiLower()
 		if d.Len() == 0 || d.Len() > 253 || certFingerprint.Len() == 0 {
-			return .Err(EdgeError.New(.ConfigError, "invalid certificate domain or fingerprint"))
+			return .Err(edge_core.EdgeError.New(.ConfigError, "invalid certificate domain or fingerprint"))
 		}
 		if profile == .TlcpDualCert && encCertFingerprint.Len() == 0 {
-			return .Err(EdgeError.New(.ConfigError, "TLCP dual-cert profile requires encCertFingerprint"))
+			return .Err(edge_core.EdgeError.New(.ConfigError, "TLCP dual-cert profile requires encCertFingerprint"))
 		}
 		self.lock.Lock()
 		defer self.lock.Unlock()
@@ -209,13 +210,13 @@ def CertManager {
 		requireClientAuth: Bool,
 		clientRootCaPem: String,
 		alpnProtocols: List[String],
-	) -> CertBundle ! EdgeError {
+	) -> CertBundle ! edge_core.EdgeError {
 		if certPem.Len() == 0 || keyPem.Len() == 0 {
-			return .Err(EdgeError.New(.ConfigError, "TLS 1.3 certPem and keyPem must both be provided"))
+			return .Err(edge_core.EdgeError.New(.ConfigError, "TLS 1.3 certPem and keyPem must both be provided"))
 		}
 		var srvCfg = match tls.TlsServerConfig.FromEd25519Pem(certPem, keyPem) {
 			.Ok(c) => c
-			.Err(e) => return .Err(EdgeError.New(.ConfigError, "invalid TLS 1.3 PEM credentials: " + e))
+			.Err(e) => return .Err(edge_core.EdgeError.New(.ConfigError, "invalid TLS 1.3 PEM credentials: " + e))
 		}
 		srvCfg.requireClientAuth = requireClientAuth
 		srvCfg.clientRootCaPem = clientRootCaPem
@@ -228,28 +229,28 @@ def CertManager {
 	}
 
 	/// Validates and atomically installs/hot-swaps a real `tls.TlsServerConfig` snapshot.
-	pub fun InstallTls13Config(self, domain: String, srvCfg: tls.TlsServerConfig) -> CertBundle ! EdgeError {
+	pub fun InstallTls13Config(self, domain: String, srvCfg: tls.TlsServerConfig) -> CertBundle ! edge_core.EdgeError {
 		let d = domain.Trim().ToAsciiLower()
 		if d.Len() == 0 || d.Len() > 253 {
-			return .Err(EdgeError.New(.ConfigError, "invalid TLS 1.3 domain"))
+			return .Err(edge_core.EdgeError.New(.ConfigError, "invalid TLS 1.3 domain"))
 		}
 		if srvCfg.certChainDer.Len() == 0 || srvCfg.ed25519Seed.Len() != 32 {
-			return .Err(EdgeError.New(.ConfigError, "TLS 1.3 config missing cert chain or 32-byte Ed25519 seed"))
+			return .Err(edge_core.EdgeError.New(.ConfigError, "TLS 1.3 config missing cert chain or 32-byte Ed25519 seed"))
 		}
 		let leaf = match tls.ParseX509Der(srvCfg.certChainDer[0]) {
 			.Ok(c) => c
-			.Err(e) => return .Err(EdgeError.New(.ConfigError, "invalid TLS 1.3 leaf X.509 DER: " + e))
+			.Err(e) => return .Err(edge_core.EdgeError.New(.ConfigError, "invalid TLS 1.3 leaf X.509 DER: " + e))
 		}
 		if srvCfg.requireClientAuth {
 			if srvCfg.clientRootCaPem.Len() == 0 {
-				return .Err(EdgeError.New(.ConfigError, "TLS 1.3 requireClientAuth requires non-empty clientRootCaPem"))
+				return .Err(edge_core.EdgeError.New(.ConfigError, "TLS 1.3 requireClientAuth requires non-empty clientRootCaPem"))
 			}
 			let cas = match tls.ParseX509PemBundle(srvCfg.clientRootCaPem) {
 				.Ok(cs) => cs
-				.Err(e) => return .Err(EdgeError.New(.ConfigError, "invalid clientRootCaPem: " + e))
+				.Err(e) => return .Err(edge_core.EdgeError.New(.ConfigError, "invalid clientRootCaPem: " + e))
 			}
 			if cas.Len() == 0 {
-				return .Err(EdgeError.New(.ConfigError, "clientRootCaPem contains no certificates"))
+				return .Err(edge_core.EdgeError.New(.ConfigError, "clientRootCaPem contains no certificates"))
 			}
 		}
 		let digest = crypto.Sha256(leaf.rawDer.AsSlice())
@@ -279,17 +280,17 @@ def CertManager {
 	}
 
 	/// Validates and atomically installs/hot-swaps a real GM/T 0024 dual-certificate `tlcp.TlcpServerConfig`.
-	pub fun InstallTlcpConfig(self, domain: String, srvCfg: tlcp.TlcpServerConfig) -> CertBundle ! EdgeError {
+	pub fun InstallTlcpConfig(self, domain: String, srvCfg: tlcp.TlcpServerConfig) -> CertBundle ! edge_core.EdgeError {
 		let d = domain.Trim().ToAsciiLower()
 		if d.Len() == 0 || d.Len() > 253 {
-			return .Err(EdgeError.New(.ConfigError, "invalid TLCP domain"))
+			return .Err(edge_core.EdgeError.New(.ConfigError, "invalid TLCP domain"))
 		}
 		if srvCfg.signCertDer.Len() == 0 || srvCfg.signKey.Len() == 0 ||
 				srvCfg.encCertDer.Len() == 0 || srvCfg.encKey.Len() == 0 {
-			return .Err(EdgeError.New(.ConfigError, "TLCP dual-cert config missing signing or encryption credentials"))
+			return .Err(edge_core.EdgeError.New(.ConfigError, "TLCP dual-cert config missing signing or encryption credentials"))
 		}
 		if srvCfg.requireClientAuth && srvCfg.clientCas.Len() == 0 {
-			return .Err(EdgeError.New(.ConfigError, "TLCP requireClientAuth requires at least one client CA"))
+			return .Err(edge_core.EdgeError.New(.ConfigError, "TLCP requireClientAuth requires at least one client CA"))
 		}
 		let signFp = "sha256:" + encoding.HexEncode(crypto.Sha256(srvCfg.signCertDer.AsSlice()).AsSlice())
 		let encFp = "sha256:" + encoding.HexEncode(crypto.Sha256(srvCfg.encCertDer.AsSlice()).AsSlice())

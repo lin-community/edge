@@ -292,3 +292,12 @@ def EdgeLock {
 
 	pub fun Unlock(self) {}
 }
+
+/// Default request body size threshold above which `lin-edge` switches to constant-memory streaming.
+pub const DEFAULT_STREAM_THRESHOLD_BYTES: I64 = 262_144
+
+/// Default hard cap on individual gRPC frame payloads (4 MiB).
+pub const DEFAULT_MAX_GRPC_FRAME_BYTES: I64 = 4_194_304
+
+/// Maximum HTTP/1.1 keep-alive requests served per TCP/TLS connection.
+pub const MAX_KEEPALIVE_REQUESTS: I64 = 1000

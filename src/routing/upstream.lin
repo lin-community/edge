@@ -6,6 +6,7 @@ import resilience
 import std.net
 import std.strings
 import std.time
+import lin_edge.core as edge_core
 
 struct UpstreamNode {
 	host: String
@@ -31,7 +32,7 @@ pub struct UpstreamNodeStats {
 
 struct UpstreamPoolState {
 	name: String
-	policy: BalancePolicy
+	policy: edge_core.BalancePolicy
 	nodes: List[UpstreamNode]
 	drainingNodes: List[UpstreamNode]
 	allowLoopback: Bool
@@ -44,16 +45,16 @@ struct UpstreamPoolState {
 /// and zero-downtime atomic snapshot replacement with graceful draining.
 pub struct UpstreamPool {
 	state: ^UpstreamPoolState
-	lock: EdgeLock
+	lock: edge_core.EdgeLock
 }
 
 def UpstreamPool {
 	pub fun New(
-		cfg: UpstreamPoolConfig,
+		cfg: edge_core.UpstreamPoolConfig,
 		allowLoopback: Bool,
 		failureThreshold: I64,
 		openDurationMs: I64,
-	) -> UpstreamPool ! EdgeError {
+	) -> UpstreamPool ! edge_core.EdgeError {
 		let effThreshold = if failureThreshold < 1 {
 			5
 		} else {
@@ -74,10 +75,10 @@ def UpstreamPool {
 		var i: I64 = 0
 		for i < cfg.targets.Len() {
 			let t = cfg.targets[i]
-			try ValidateUpstreamHost(t.host, allowLoopback)
+			try edge_core.ValidateUpstreamHost(t.host, allowLoopback)
 			let cb = match resilience.CircuitBreaker.New(bOpts) {
 				.Ok(b) => b
-				.Err(e) => return .Err(EdgeError.New(.ConfigError, e.ToString()))
+				.Err(e) => return .Err(edge_core.EdgeError.New(.ConfigError, e.ToString()))
 			}
 			nodes.Push(UpstreamNode{
 				host: t.host
@@ -102,15 +103,15 @@ def UpstreamPool {
 				openDurationMs: effOpenMs
 				snapshotEpoch: 1
 			}
-			lock: EdgeLock.New()
+			lock: edge_core.EdgeLock.New()
 		})
 	}
 
 	/// Atomically validates and replaces active targets, preserving breaker state for unchanged
 	/// `(host, port)` nodes and gracefully draining removed nodes that still have active connections.
-	pub fun ReplaceTargets(self, newTargets: List[UpstreamTarget]) -> I64 ! EdgeError {
+	pub fun ReplaceTargets(self, newTargets: List[edge_core.UpstreamTarget]) -> I64 ! edge_core.EdgeError {
 		if newTargets.Len() == 0 {
-			return .Err(EdgeError.New(.ConfigError, "upstream target snapshot must not be empty"))
+			return .Err(edge_core.EdgeError.New(.ConfigError, "upstream target snapshot must not be empty"))
 		}
 		self.lock.Lock()
 		defer self.lock.Unlock()
@@ -125,12 +126,12 @@ def UpstreamPool {
 		var vi: I64 = 0
 		for vi < newTargets.Len() {
 			let t = newTargets[vi]
-			try ValidateUpstreamHost(t.host, (*st).allowLoopback)
+			try edge_core.ValidateUpstreamHost(t.host, (*st).allowLoopback)
 			if t.port < 1 || t.port > 65535 {
-				return .Err(EdgeError.New(.ConfigError, "upstream port out of range"))
+				return .Err(edge_core.EdgeError.New(.ConfigError, "upstream port out of range"))
 			}
 			if t.weight < 1 || t.weight > 1000 {
-				return .Err(EdgeError.New(.ConfigError, "upstream weight out of range"))
+				return .Err(edge_core.EdgeError.New(.ConfigError, "upstream weight out of range"))
 			}
 			vi += 1
 		}
@@ -165,7 +166,7 @@ def UpstreamPool {
 			if !reused {
 				let cb = match resilience.CircuitBreaker.New(bOpts) {
 					.Ok(b) => b
-					.Err(e) => return .Err(EdgeError.New(.ConfigError, e.ToString()))
+					.Err(e) => return .Err(edge_core.EdgeError.New(.ConfigError, e.ToString()))
 				}
 				nextNodes.Push(UpstreamNode{
 					host: t.host
@@ -447,7 +448,7 @@ pub fun IsIdempotentMethod(method: String) -> Bool {
 /// Encodes an outbound HTTP/1.1 proxy request, stripping hop-by-hop headers and injecting
 /// `X-Forwarded-For`, `X-Forwarded-Proto`, `Via: 1.1 lin-edge`, and optional W3C `traceparent`.
 pub fun BuildUpstreamRequestBytesWithTrace(
-	req: EdgeRequest,
+	req: edge_core.EdgeRequest,
 	upstreamHostPort: String,
 	traceparent: String,
 	forwardedProto: String,
@@ -480,7 +481,7 @@ pub fun BuildUpstreamRequestBytesWithTrace(
 		sb.Append(v)
 		sb.Append("\r\n")
 	}
-	if traceparent.Len() > 0 && !ContainsCtlOrCrLf(traceparent.Bytes()) {
+	if traceparent.Len() > 0 && !edge_core.ContainsCtlOrCrLf(traceparent.Bytes()) {
 		sb.Append("traceparent: ")
 		sb.Append(traceparent)
 		sb.Append("\r\n")
@@ -512,49 +513,49 @@ pub fun BuildUpstreamRequestBytesWithTrace(
 
 /// Encodes an outbound HTTP/1.1 proxy request, stripping hop-by-hop headers and injecting
 /// `X-Forwarded-For`, `X-Forwarded-Proto`, and `Via: 1.1 lin-edge`.
-pub fun BuildUpstreamRequestBytes(req: EdgeRequest, upstreamHostPort: String) -> List[U8] {
+pub fun BuildUpstreamRequestBytes(req: edge_core.EdgeRequest, upstreamHostPort: String) -> List[U8] {
 	BuildUpstreamRequestBytesWithTrace(req, upstreamHostPort, "", "http")
 }
 
-fun DecodeChunkedBody(raw: Slice[U8], maxResponseBytes: I64) -> List[U8] ! EdgeError {
+fun DecodeChunkedBody(raw: Slice[U8], maxResponseBytes: I64) -> List[U8] ! edge_core.EdgeError {
 	let out = List[U8].WithCapacity(256)
 	let total = raw.Len()
 	var cur: I64 = 0
 	var chunks: I64 = 0
 	for true {
-		let szEnd = FindCrlfFrom(raw, cur)
+		let szEnd = edge_core.FindCrlfFrom(raw, cur)
 		if szEnd < 0 {
-			return .Err(EdgeError.New(.UpstreamError, "truncated upstream chunked size line"))
+			return .Err(edge_core.EdgeError.New(.UpstreamError, "truncated upstream chunked size line"))
 		}
 		let szLine = String.FromBytes(raw[cur..szEnd]).Trim()
 		let szTok = match szLine.IndexOf(";") {
 			.Some(semi) => szLine.Slice(0, semi).Trim()
 			.None => szLine
 		}
-		let chunkSz = match ParseHexI64(szTok) {
+		let chunkSz = match edge_core.ParseHexI64(szTok) {
 			.Some(n) => n
-			.None => return .Err(EdgeError.New(.UpstreamError, "invalid upstream chunked size"))
+			.None => return .Err(edge_core.EdgeError.New(.UpstreamError, "invalid upstream chunked size"))
 		}
 		cur = szEnd + 2
 		if chunkSz == 0 {
 			if total - cur < 2 || raw[cur] != b'\r' || raw[cur + 1] != b'\n' {
-				return .Err(EdgeError.New(.UpstreamError, "malformed upstream chunked terminator"))
+				return .Err(edge_core.EdgeError.New(.UpstreamError, "malformed upstream chunked terminator"))
 			}
 			return .Ok(out)
 		}
 		chunks += 1
 		if chunks > 16384 {
-			return .Err(EdgeError.New(.UpstreamError, "upstream chunked response exceeded chunk limit"))
+			return .Err(edge_core.EdgeError.New(.UpstreamError, "upstream chunked response exceeded chunk limit"))
 		}
 		if maxResponseBytes - out.Len() < chunkSz {
-			return .Err(EdgeError.New(.PayloadTooLarge, "upstream chunked response exceeds maxResponseBytes"))
+			return .Err(edge_core.EdgeError.New(.PayloadTooLarge, "upstream chunked response exceeds maxResponseBytes"))
 		}
 		if total - cur < chunkSz + 2 {
-			return .Err(EdgeError.New(.UpstreamError, "truncated upstream chunked payload"))
+			return .Err(edge_core.EdgeError.New(.UpstreamError, "truncated upstream chunked payload"))
 		}
 		out.AppendSlice(raw[cur..cur + chunkSz])
 		if raw[cur + chunkSz] != b'\r' || raw[cur + chunkSz + 1] != b'\n' {
-			return .Err(EdgeError.New(.UpstreamError, "missing CRLF after upstream chunk payload"))
+			return .Err(edge_core.EdgeError.New(.UpstreamError, "missing CRLF after upstream chunk payload"))
 		}
 		cur += chunkSz + 2
 	}
@@ -563,28 +564,28 @@ fun DecodeChunkedBody(raw: Slice[U8], maxResponseBytes: I64) -> List[U8] ! EdgeE
 
 /// Parses an HTTP/1.1 upstream response buffer into `EdgeResponse`, decoding `Transfer-Encoding: chunked`
 /// when present, stripping hop-by-hop headers, and enforcing `maxResponseBytes`.
-pub fun ParseUpstreamResponse(raw: Slice[U8], maxResponseBytes: I64) -> EdgeResponse ! EdgeError {
+pub fun ParseUpstreamResponse(raw: Slice[U8], maxResponseBytes: I64) -> edge_core.EdgeResponse ! edge_core.EdgeError {
 	let hdrEnd = bytes.FindBytesSlice(raw, "\r\n\r\n".Bytes())
 	if hdrEnd < 0 {
-		return .Err(EdgeError.New(.UpstreamError, "incomplete upstream HTTP response"))
+		return .Err(edge_core.EdgeError.New(.UpstreamError, "incomplete upstream HTTP response"))
 	}
-	let lineEnd = FindCrlfFrom(raw, 0)
+	let lineEnd = edge_core.FindCrlfFrom(raw, 0)
 	if lineEnd <= 0 {
-		return .Err(EdgeError.New(.UpstreamError, "malformed upstream status line"))
+		return .Err(edge_core.EdgeError.New(.UpstreamError, "malformed upstream status line"))
 	}
 	let statusLine = String.FromBytes(raw[0..lineEnd])
 	let sp1 = match statusLine.IndexOf(" ") {
 		.Some(i) => i
-		.None => return .Err(EdgeError.New(.UpstreamError, "malformed upstream status line"))
+		.None => return .Err(edge_core.EdgeError.New(.UpstreamError, "malformed upstream status line"))
 	}
 	let rest = statusLine.Slice(sp1 + 1, statusLine.Len())
 	let codeStr = match rest.IndexOf(" ") {
 		.Some(i) => rest.Slice(0, i)
 		.None => rest
 	}
-	let status = match ParseStrictDecimalI64(codeStr) {
+	let status = match edge_core.ParseStrictDecimalI64(codeStr) {
 		.Some(c) => c
-		.None => return .Err(EdgeError.New(.UpstreamError, "invalid upstream status code"))
+		.None => return .Err(edge_core.EdgeError.New(.UpstreamError, "invalid upstream status code"))
 	}
 	let headers: Map[String, String] = [:]
 	var isChunked = false
@@ -592,7 +593,7 @@ pub fun ParseUpstreamResponse(raw: Slice[U8], maxResponseBytes: I64) -> EdgeResp
 	var seenCl = false
 	var pos = lineEnd + 2
 	for pos < hdrEnd {
-		let nextEnd = FindCrlfFrom(raw, pos)
+		let nextEnd = edge_core.FindCrlfFrom(raw, pos)
 		if nextEnd < 0 || nextEnd > hdrEnd {
 			break
 		}
@@ -603,16 +604,16 @@ pub fun ParseUpstreamResponse(raw: Slice[U8], maxResponseBytes: I64) -> EdgeResp
 			let val = line.Slice(col + 1, line.Len()).Trim()
 			if lower == "transfer-encoding" {
 				if seenCl {
-					return .Err(EdgeError.New(.UpstreamError, "ambiguous upstream CL+TE response rejected"))
+					return .Err(edge_core.EdgeError.New(.UpstreamError, "ambiguous upstream CL+TE response rejected"))
 				}
 				if seenTe || val.ToAsciiLower() != "chunked" {
-					return .Err(EdgeError.New(.UpstreamError, "unsupported upstream Transfer-Encoding rejected"))
+					return .Err(edge_core.EdgeError.New(.UpstreamError, "unsupported upstream Transfer-Encoding rejected"))
 				}
 				seenTe = true
 				isChunked = true
 			} else if lower == "content-length" {
 				if seenTe {
-					return .Err(EdgeError.New(.UpstreamError, "ambiguous upstream TE+CL response rejected"))
+					return .Err(edge_core.EdgeError.New(.UpstreamError, "ambiguous upstream TE+CL response rejected"))
 				}
 				seenCl = true
 			}
@@ -628,7 +629,7 @@ pub fun ParseUpstreamResponse(raw: Slice[U8], maxResponseBytes: I64) -> EdgeResp
 		try DecodeChunkedBody(bodySlice, maxResponseBytes)
 	} else {
 		if bodySlice.Len() > maxResponseBytes {
-			return .Err(EdgeError.New(.PayloadTooLarge, "upstream response exceeds maxResponseBytes"))
+			return .Err(edge_core.EdgeError.New(.PayloadTooLarge, "upstream response exceeds maxResponseBytes"))
 		}
 		let b = List[U8].WithCapacity(bodySlice.Len())
 		if bodySlice.Len() > 0 {
@@ -636,9 +637,9 @@ pub fun ParseUpstreamResponse(raw: Slice[U8], maxResponseBytes: I64) -> EdgeResp
 		}
 		b
 	}
-	.Ok(EdgeResponse{
+	.Ok(edge_core.EdgeResponse{
 		status: status
-		reason: HttpReasonPhrase(status)
+		reason: edge_core.HttpReasonPhrase(status)
 		headers: headers
 		body: body
 	})
@@ -650,20 +651,20 @@ pub fun ParseUpstreamResponse(raw: Slice[U8], maxResponseBytes: I64) -> EdgeResp
 @When(BuildTarget.HAS_NET)
 pub fun ForwardToUpstreamPoolTraced(
 	pool: UpstreamPool,
-	req: EdgeRequest,
+	req: edge_core.EdgeRequest,
 	maxResponseBytes: I64,
 	traceparent: String,
 	forwardedProto: String,
-) -> struct(EdgeResponse, I64) ! EdgeError {
+) -> struct(edge_core.EdgeResponse, I64) ! edge_core.EdgeError {
 	let maxAttempts = if IsIdempotentMethod(req.method) { 2 } else { 1 }
 	var attempt: I64 = 0
-	var lastErr = EdgeError.New(.UpstreamError, "no healthy upstream targets available")
+	var lastErr = edge_core.EdgeError.New(.UpstreamError, "no healthy upstream targets available")
 	for attempt < maxAttempts {
 		let picked = match pool.PickNodeTarget() {
 			.Some(p) => p
 			.None => return .Err(lastErr)
 		}
-		try ValidateUpstreamHost(picked.0, pool.AllowLoopback())
+		try edge_core.ValidateUpstreamHost(picked.0, pool.AllowLoopback())
 		let addrStr = picked.1
 		match ForwardOnceTcpTraced(addrStr, req, maxResponseBytes, traceparent, forwardedProto) {
 			.Ok(resp) => {
@@ -684,7 +685,11 @@ pub fun ForwardToUpstreamPoolTraced(
 /// Forwards an HTTP/1.1 request over TCP to `pool` with SSRF re-validation, WRR/LeastConn,
 /// circuit breaker protection, and automatic idempotent retry.
 @When(BuildTarget.HAS_NET)
-pub fun ForwardToUpstreamPool(pool: UpstreamPool, req: EdgeRequest, maxResponseBytes: I64) -> EdgeResponse ! EdgeError {
+pub fun ForwardToUpstreamPool(
+	pool: UpstreamPool,
+	req: edge_core.EdgeRequest,
+	maxResponseBytes: I64,
+) -> edge_core.EdgeResponse ! edge_core.EdgeError {
 	let res = try ForwardToUpstreamPoolTraced(pool, req, maxResponseBytes, "", "http")
 	.Ok(res.0)
 }
@@ -692,18 +697,18 @@ pub fun ForwardToUpstreamPool(pool: UpstreamPool, req: EdgeRequest, maxResponseB
 @When(BuildTarget.HAS_NET)
 fun ForwardOnceTcpTraced(
 	addrStr: String,
-	req: EdgeRequest,
+	req: edge_core.EdgeRequest,
 	maxResponseBytes: I64,
 	traceparent: String,
 	forwardedProto: String,
-) -> EdgeResponse ! EdgeError {
+) -> edge_core.EdgeResponse ! edge_core.EdgeError {
 	let addr = match net.SocketAddr.Parse(addrStr) {
 		.Some(a) => a
-		.None => return .Err(EdgeError.New(.UpstreamError, "invalid upstream socket addr: " + addrStr))
+		.None => return .Err(edge_core.EdgeError.New(.UpstreamError, "invalid upstream socket addr: " + addrStr))
 	}
 	var conn = match net.TcpStream.Connect(addr) {
 		.Ok(s) => s
-		.Err(e) => return .Err(EdgeError.New(.UpstreamError, "connect upstream failed: " + e.ToString()))
+		.Err(e) => return .Err(edge_core.EdgeError.New(.UpstreamError, "connect upstream failed: " + e.ToString()))
 	}
 	defer conn.Close()
 	conn.SetReadTimeout(time.Duration.FromMillis(5000))
@@ -716,11 +721,11 @@ fun ForwardOnceTcpTraced(
 		match conn.Write(sl[written..sl.Len()]) {
 			.Ok(n) => {
 				if n <= 0 {
-					return .Err(EdgeError.New(.UpstreamError, "short write to upstream"))
+					return .Err(edge_core.EdgeError.New(.UpstreamError, "short write to upstream"))
 				}
 				written += n
 			}
-			.Err(e) => return .Err(EdgeError.New(.UpstreamError, "write upstream failed: " + e.ToString()))
+			.Err(e) => return .Err(edge_core.EdgeError.New(.UpstreamError, "write upstream failed: " + e.ToString()))
 		}
 	}
 
@@ -728,7 +733,7 @@ fun ForwardOnceTcpTraced(
 	for true {
 		let remainCap = maxResponseBytes - respBuf.Len()
 		if remainCap <= 0 {
-			return .Err(EdgeError.New(.PayloadTooLarge, "upstream response exceeds limit"))
+			return .Err(edge_core.EdgeError.New(.PayloadTooLarge, "upstream response exceeds limit"))
 		}
 		let chunk = if remainCap > 16384 { 16384 } else { remainCap }
 		match conn.Read(respBuf, chunk) {

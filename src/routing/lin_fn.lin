@@ -2,6 +2,7 @@
 //! versioned hot-update swaps & instant rollback, and strict `WasmSandboxBudget` fuel/size caps.
 
 import std.time
+import lin_edge.core as edge_core
 
 /// Hard execution resource budget enforced on every `lin-fn` invocation.
 pub struct WasmSandboxBudget {
@@ -19,7 +20,7 @@ def WasmSandboxBudget {
 
 /// Execution context passed to an edge function handler with step-fuel metering.
 pub struct FnContext {
-	pub request: EdgeRequest
+	pub request: edge_core.EdgeRequest
 	pub budget: WasmSandboxBudget
 	pub stepsUsed: ^I64
 	pub startedNanos: I64
@@ -27,22 +28,22 @@ pub struct FnContext {
 
 def FnContext {
 	/// Consumes `cost` execution steps and enforces both `maxSteps` and `timeoutMs` hard quotas.
-	pub fun ConsumeFuel(self, cost: I64) -> Unit ! EdgeError {
+	pub fun ConsumeFuel(self, cost: I64) -> Unit ! edge_core.EdgeError {
 		let next = *self.stepsUsed + cost
 		if next > self.budget.maxSteps {
-			return .Err(EdgeError.New(.BudgetExceeded, "lin-fn exceeded maxSteps fuel quota"))
+			return .Err(edge_core.EdgeError.New(.BudgetExceeded, "lin-fn exceeded maxSteps fuel quota"))
 		}
 		*self.stepsUsed = next
 		let elapsedMs = (time.NowNanos() - self.startedNanos) / 1_000_000
 		if elapsedMs > self.budget.timeoutMs {
-			return .Err(EdgeError.New(.BudgetExceeded, "lin-fn exceeded timeoutMs quota"))
+			return .Err(edge_core.EdgeError.New(.BudgetExceeded, "lin-fn exceeded timeoutMs quota"))
 		}
 		.Ok(.())
 	}
 }
 
 /// Edge function handler signature.
-pub type EdgeFnHandler = (FnContext) -> EdgeResponse ! EdgeError
+pub type EdgeFnHandler = (FnContext) -> edge_core.EdgeResponse ! edge_core.EdgeError
 
 /// Per-function telemetry snapshot.
 pub struct FnStats {
@@ -74,18 +75,21 @@ struct FnRuntimeState {
 /// Thread-safe built-in `lin-fn` Serverless runtime with atomic version hot-swap & rollback.
 pub struct FnRuntime {
 	state: ^FnRuntimeState
-	lock: EdgeLock
+	lock: edge_core.EdgeLock
 }
 
 def FnRuntime {
 	pub fun New() -> FnRuntime {
-		FnRuntime{ state: box FnRuntimeState{ funcs: [:] }; lock: EdgeLock.New() }
+		FnRuntime{
+			state: box FnRuntimeState{ funcs: [:] }
+			lock: edge_core.EdgeLock.New()
+		}
 	}
 
 	/// Registers or deploys a new hot-swappable version of function `name` (returns version >= 1).
-	pub fun Deploy(self, name: String, budget: WasmSandboxBudget, handler: EdgeFnHandler) -> I64 ! EdgeError {
+	pub fun Deploy(self, name: String, budget: WasmSandboxBudget, handler: EdgeFnHandler) -> I64 ! edge_core.EdgeError {
 		if name.Len() == 0 || name.Len() > 64 {
-			return .Err(EdgeError.New(.BadRequest, "invalid lin-fn name"))
+			return .Err(edge_core.EdgeError.New(.BadRequest, "invalid lin-fn name"))
 		}
 		self.lock.Lock()
 		defer self.lock.Unlock()
@@ -120,14 +124,14 @@ def FnRuntime {
 	}
 
 	/// Atomically rolls back `name` to its immediately preceding deployed version.
-	pub fun Rollback(self, name: String) -> I64 ! EdgeError {
+	pub fun Rollback(self, name: String) -> I64 ! edge_core.EdgeError {
 		self.lock.Lock()
 		defer self.lock.Unlock()
 		let st = self.state
 		match (*st).funcs.Get(name) {
 			.Some(existing) => {
 				if existing.activeIdx <= 0 {
-					return .Err(EdgeError.New(.BadRequest, "no previous lin-fn version to roll back to"))
+					return .Err(edge_core.EdgeError.New(.BadRequest, "no previous lin-fn version to roll back to"))
 				}
 				var updated = existing
 				updated.activeIdx -= 1
@@ -135,22 +139,22 @@ def FnRuntime {
 				(*st).funcs.Set(name, updated)
 				.Ok(updated.activeIdx + 1)
 			}
-			.None => .Err(EdgeError.New(.NotFound, "lin-fn not found: " + name))
+			.None => .Err(edge_core.EdgeError.New(.NotFound, "lin-fn not found: " + name))
 		}
 	}
 
 	/// Invokes `name` enforcing `maxInputBytes`, `maxSteps`, `timeoutMs`, and `maxOutputBytes`.
-	pub fun Invoke(self, name: String, req: EdgeRequest) -> EdgeResponse {
+	pub fun Invoke(self, name: String, req: edge_core.EdgeRequest) -> edge_core.EdgeResponse {
 		self.lock.Lock()
 		let entryOpt = (*self.state).funcs.Get(name)
 		self.lock.Unlock()
 		let entry = match entryOpt {
 			.Some(e) => e
-			.None => return EdgeResponse.Json(404, #"{"error":"lin-fn not found"}"#)
+			.None => return edge_core.EdgeResponse.Json(404, #"{"error":"lin-fn not found"}"#)
 		}
 		if req.body.Len() > entry.budget.maxInputBytes {
 			self.RecordResult(name, true, 0)
-			return EdgeResponse.Json(413, #"{"error":"lin-fn input exceeds maxInputBytes"}"#)
+			return edge_core.EdgeResponse.Json(413, #"{"error":"lin-fn input exceeds maxInputBytes"}"#)
 		}
 
 		let t0 = time.NowNanos()
@@ -166,7 +170,7 @@ def FnRuntime {
 				if r.body.Len() > entry.budget.maxOutputBytes {
 					let lat = (time.NowNanos() - t0) / 1000
 					self.RecordResult(name, true, lat)
-					return EdgeResponse.Json(500, #"{"error":"lin-fn output exceeds maxOutputBytes"}"#)
+					return edge_core.EdgeResponse.Json(500, #"{"error":"lin-fn output exceeds maxOutputBytes"}"#)
 				}
 				let out = r
 				out.headers.Set("X-Lin-Fn", name)
@@ -180,9 +184,9 @@ def FnRuntime {
 				let isBudget = e.kind == .BudgetExceeded
 				self.RecordResult(name, isBudget, lat)
 				if isBudget {
-					EdgeResponse.Json(504, #"{"error":"lin-fn sandbox budget exceeded"}"#)
+					edge_core.EdgeResponse.Json(504, #"{"error":"lin-fn sandbox budget exceeded"}"#)
 				} else {
-					EdgeResponse.Json(500, #"{"error":"lin-fn execution error"}"#)
+					edge_core.EdgeResponse.Json(500, #"{"error":"lin-fn execution error"}"#)
 				}
 			}
 		}

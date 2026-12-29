@@ -3,6 +3,9 @@
 
 import loom_ui
 import prometheus
+import lin_edge.cache as edge_cache
+import lin_edge.core as edge_core
+import lin_edge.routing as edge_routing
 
 /// Prometheus telemetry handles owned by `EdgeEngine`.
 pub struct EdgeMetrics {
@@ -16,34 +19,34 @@ pub struct EdgeMetrics {
 }
 
 def EdgeMetrics {
-	pub fun New() -> EdgeMetrics ! EdgeError {
+	pub fun New() -> EdgeMetrics ! edge_core.EdgeError {
 		let reg = match prometheus.Registry.WithNamespace("lin_edge") {
 			.Ok(r) => r
-			.Err(e) => return .Err(EdgeError.New(.ConfigError, e.ToString()))
+			.Err(e) => return .Err(edge_core.EdgeError.New(.ConfigError, e.ToString()))
 		}
 		let reqs = match reg.Counter("http_requests_total", "Total HTTP requests processed by lin-edge.") {
 			.Ok(c) => c
-			.Err(e) => return .Err(EdgeError.New(.ConfigError, e.ToString()))
+			.Err(e) => return .Err(edge_core.EdgeError.New(.ConfigError, e.ToString()))
 		}
 		let hits = match reg.Counter("cdn_cache_hits_total", "Total L1/L2 CDN cache hits.") {
 			.Ok(c) => c
-			.Err(e) => return .Err(EdgeError.New(.ConfigError, e.ToString()))
+			.Err(e) => return .Err(edge_core.EdgeError.New(.ConfigError, e.ToString()))
 		}
 		let misses = match reg.Counter("cdn_cache_misses_total", "Total CDN cache misses.") {
 			.Ok(c) => c
-			.Err(e) => return .Err(EdgeError.New(.ConfigError, e.ToString()))
+			.Err(e) => return .Err(edge_core.EdgeError.New(.ConfigError, e.ToString()))
 		}
 		let blocked = match reg.Counter("security_blocked_total", "Total requests blocked by anti-smuggling/traversal/SSRF/rate-limit.") {
 			.Ok(c) => c
-			.Err(e) => return .Err(EdgeError.New(.ConfigError, e.ToString()))
+			.Err(e) => return .Err(edge_core.EdgeError.New(.ConfigError, e.ToString()))
 		}
 		let fns = match reg.Counter("fn_invocations_total", "Total lin-fn serverless invocations.") {
 			.Ok(c) => c
-			.Err(e) => return .Err(EdgeError.New(.ConfigError, e.ToString()))
+			.Err(e) => return .Err(edge_core.EdgeError.New(.ConfigError, e.ToString()))
 		}
 		let certEpoch = match reg.Gauge("tls_cert_epoch", "Current atomic TLS/TLCP certificate reload epoch.") {
 			.Ok(g) => g
-			.Err(e) => return .Err(EdgeError.New(.ConfigError, e.ToString()))
+			.Err(e) => return .Err(edge_core.EdgeError.New(.ConfigError, e.ToString()))
 		}
 		.Ok(EdgeMetrics{
 			registry: reg
@@ -68,9 +71,9 @@ pub fun RenderEdgeDashboardHtml(
 	theme: loom_ui.ThemeMode,
 	configEpoch: I64,
 	certEpoch: I64,
-	cacheStats: CacheStats,
-	upstreams: List[UpstreamNodeStats],
-	fnStats: List[FnStats],
+	cacheStats: edge_cache.CacheStats,
+	upstreams: List[edge_routing.UpstreamNodeStats],
+	fnStats: List[edge_routing.FnStats],
 ) -> String {
 	let cards: List[loom_ui.VNode] = [
 		loom_ui.MetricCard(loom_ui.MetricCardProps{

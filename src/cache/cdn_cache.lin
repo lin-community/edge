@@ -4,6 +4,7 @@
 import std.strings
 import std.time
 import storage_kit
+import lin_edge.core as edge_core
 
 const L2_PAGE_SIZE: I64 = 4096
 const L2_MAX_PAYLOAD_PER_PAGE: I64 = 4088 // [len:4][crc32c:4][payload<=4088]
@@ -65,7 +66,7 @@ pub fun ParseCacheControlTtl(headerVal: String, defaultTtlSec: I64) -> I64 {
 		let p = parts[i].Trim()
 		if p.StartsWith("max-age=") {
 			let numStr = p.Slice(8, p.Len()).Trim()
-			if let .Some(sec) = ParseStrictDecimalI64(numStr) {
+			if let .Some(sec) = edge_core.ParseStrictDecimalI64(numStr) {
 				return sec
 			}
 		}
@@ -76,54 +77,54 @@ pub fun ParseCacheControlTtl(headerVal: String, defaultTtlSec: I64) -> I64 {
 
 /// Parses a single HTTP `Range: bytes=start-end` header against `totalLen`.
 /// Returns `.Ok(.Some((start, endInclusive)))`, `.Ok(.None)` if no Range header, or `.Err` for 416.
-pub fun ParseByteRange(rangeHeader: String, totalLen: I64) -> ?struct(I64, I64) ! EdgeError {
+pub fun ParseByteRange(rangeHeader: String, totalLen: I64) -> ?struct(I64, I64) ! edge_core.EdgeError {
 	let h = rangeHeader.Trim().ToAsciiLower()
 	if h.Len() == 0 {
 		return .Ok(.None)
 	}
 	if !h.StartsWith("bytes=") || h.Contains(",") {
-		return .Err(EdgeError.New(.BadRequest, "unsupported Range header"))
+		return .Err(edge_core.EdgeError.New(.BadRequest, "unsupported Range header"))
 	}
 	if totalLen <= 0 {
-		return .Err(EdgeError.New(.BadRequest, "range not satisfiable on empty body"))
+		return .Err(edge_core.EdgeError.New(.BadRequest, "range not satisfiable on empty body"))
 	}
 	let spec = h.Slice(6, h.Len()).Trim()
 	let dash = match spec.IndexOf("-") {
 		.Some(idx) => idx
-		.None => return .Err(EdgeError.New(.BadRequest, "malformed Range header"))
+		.None => return .Err(edge_core.EdgeError.New(.BadRequest, "malformed Range header"))
 	}
 	let left = spec.Slice(0, dash).Trim()
 	let right = spec.Slice(dash + 1, spec.Len()).Trim()
 	if left.Len() == 0 {
 		// Suffix range `bytes=-N`
-		let suf = match ParseStrictDecimalI64(right) {
+		let suf = match edge_core.ParseStrictDecimalI64(right) {
 			.Some(v) => if v > 0 {
 				v
 			} else {
-				return .Err(EdgeError.New(.BadRequest, "empty suffix range"))
+				return .Err(edge_core.EdgeError.New(.BadRequest, "empty suffix range"))
 			}
-			.None => return .Err(EdgeError.New(.BadRequest, "invalid suffix range"))
+			.None => return .Err(edge_core.EdgeError.New(.BadRequest, "invalid suffix range"))
 		}
 		let start = if suf >= totalLen { 0 } else { totalLen - suf }
 		return .Ok(.Some(.(start, totalLen - 1)))
 	}
-	let start = match ParseStrictDecimalI64(left) {
+	let start = match edge_core.ParseStrictDecimalI64(left) {
 		.Some(v) => v
-		.None => return .Err(EdgeError.New(.BadRequest, "invalid range start"))
+		.None => return .Err(edge_core.EdgeError.New(.BadRequest, "invalid range start"))
 	}
 	if start >= totalLen {
-		return .Err(EdgeError.New(.BadRequest, "range start beyond body length"))
+		return .Err(edge_core.EdgeError.New(.BadRequest, "range start beyond body length"))
 	}
 	let endInc = if right.Len() == 0 {
 		totalLen - 1
 	} else {
-		match ParseStrictDecimalI64(right) {
+		match edge_core.ParseStrictDecimalI64(right) {
 			.Some(v) => if v >= totalLen { totalLen - 1 } else { v }
-			.None => return .Err(EdgeError.New(.BadRequest, "invalid range end"))
+			.None => return .Err(edge_core.EdgeError.New(.BadRequest, "invalid range end"))
 		}
 	}
 	if endInc < start {
-		return .Err(EdgeError.New(.BadRequest, "range end < start"))
+		return .Err(edge_core.EdgeError.New(.BadRequest, "range end < start"))
 	}
 	.Ok(.Some(.(start, endInc)))
 }
@@ -161,19 +162,19 @@ struct CdnCacheState {
 /// Thread-safe 2-tier CDN cache backed by L1 LRU memory and L2 `storage_kit` CRC32C pages.
 pub struct CdnCache {
 	state: ^CdnCacheState
-	lock: EdgeLock
+	lock: edge_core.EdgeLock
 }
 
 def CdnCache {
-	pub fun New(maxBytes: I64) -> CdnCache ! EdgeError {
+	pub fun New(maxBytes: I64) -> CdnCache ! edge_core.EdgeError {
 		let cap = if maxBytes < 4096 { 4096 } else { maxBytes }
 		let memIo = match storage_kit.MemPageIo.New(L2_PAGE_SIZE) {
 			.Ok(m) => m
-			.Err(e) => return .Err(EdgeError.New(.CacheError, e.ToString()))
+			.Err(e) => return .Err(edge_core.EdgeError.New(.CacheError, e.ToString()))
 		}
 		let pool = match storage_kit.PageCache.New(memIo, L2_MAX_ENTRIES) {
 			.Ok(p) => p
-			.Err(e) => return .Err(EdgeError.New(.CacheError, e.ToString()))
+			.Err(e) => return .Err(edge_core.EdgeError.New(.CacheError, e.ToString()))
 		}
 		let scratch = List[U8].WithCapacity(L2_PAGE_SIZE)
 		storage_kit.EnsureListLen(scratch, L2_PAGE_SIZE)
@@ -194,7 +195,7 @@ def CdnCache {
 				misses: 0
 				evictions: 0
 			}
-			lock: EdgeLock.New()
+			lock: edge_core.EdgeLock.New()
 		})
 	}
 
@@ -498,10 +499,14 @@ def CdnCache {
 }
 
 /// Builds an HTTP response from a cached entry, honoring `If-None-Match` (`304`) and `Range` (`206`/`416`).
-pub fun BuildCachedHttpResponse(entry: CachedEntry, req: EdgeRequest, cacheLabel: String) -> EdgeResponse {
+pub fun BuildCachedHttpResponse(
+	entry: CachedEntry,
+	req: edge_core.EdgeRequest,
+	cacheLabel: String,
+) -> edge_core.EdgeResponse {
 	let inm = req.Header("if-none-match").Trim()
 	if inm.Len() > 0 && (inm == entry.etag || inm == "*") {
-		let r304 = EdgeResponse.Empty(304)
+		let r304 = edge_core.EdgeResponse.Empty(304)
 		r304.headers.Set("ETag", entry.etag)
 		r304.headers.Set("X-Cache", cacheLabel)
 		return r304
@@ -515,7 +520,7 @@ pub fun BuildCachedHttpResponse(entry: CachedEntry, req: EdgeRequest, cacheLabel
 				let sliceLen = endInc - start + 1
 				let part = List[U8].WithCapacity(sliceLen)
 				part.AppendSlice(entry.body.AsSlice()[start..endInc + 1])
-				let r206 = EdgeResponse.New(206, entry.contentType, part)
+				let r206 = edge_core.EdgeResponse.New(206, entry.contentType, part)
 				r206.headers.Set("ETag", entry.etag)
 				r206.headers.Set("Accept-Ranges", "bytes")
 				r206.headers.Set(
@@ -527,14 +532,14 @@ pub fun BuildCachedHttpResponse(entry: CachedEntry, req: EdgeRequest, cacheLabel
 			}
 			.Ok(.None) => {}
 			.Err(_) => {
-				let r416 = EdgeResponse.Empty(416)
+				let r416 = edge_core.EdgeResponse.Empty(416)
 				r416.headers.Set("Content-Range", "bytes */" + entry.body.Len().ToString())
 				r416.headers.Set("X-Cache", cacheLabel)
 				return r416
 			}
 		}
 	}
-	let resp = EdgeResponse.New(entry.status, entry.contentType, entry.body)
+	let resp = edge_core.EdgeResponse.New(entry.status, entry.contentType, entry.body)
 	resp.headers.Set("ETag", entry.etag)
 	resp.headers.Set("Accept-Ranges", "bytes")
 	resp.headers.Set("X-Cache", cacheLabel)
@@ -542,7 +547,7 @@ pub fun BuildCachedHttpResponse(entry: CachedEntry, req: EdgeRequest, cacheLabel
 }
 
 struct InflightCall {
-	waiters: List[Channel[EdgeResponse]]
+	waiters: List[Channel[edge_core.EdgeResponse]]
 }
 
 struct SingleflightState {
@@ -553,25 +558,28 @@ struct SingleflightState {
 /// exactly 1 upstream/origin execution (`--race` safe).
 pub struct SingleflightGroup {
 	state: ^SingleflightState
-	lock: EdgeLock
+	lock: edge_core.EdgeLock
 }
 
 def SingleflightGroup {
 	pub fun New() -> SingleflightGroup {
-		SingleflightGroup{ state: box SingleflightState{ inflight: [:] }; lock: EdgeLock.New() }
+		SingleflightGroup{
+			state: box SingleflightState{ inflight: [:] }
+			lock: edge_core.EdgeLock.New()
+		}
 	}
 
 	/// Executes `loader()` at most once for all concurrent callers sharing `key`, broadcasting
 	/// the resulting `EdgeResponse` to every coalesced waiter.
-	pub fun Do(self, key: String, loader: () -> EdgeResponse) -> EdgeResponse {
+	pub fun Do(self, key: String, loader: () -> edge_core.EdgeResponse) -> edge_core.EdgeResponse {
 		self.lock.Lock()
 		if let .Some(call) = (*self.state).inflight.Get(key) {
-			let ch: Channel[EdgeResponse] = Channel[EdgeResponse].New(1)
+			let ch: Channel[edge_core.EdgeResponse] = Channel[edge_core.EdgeResponse].New(1)
 			(*call).waiters.Push(ch)
 			self.lock.Unlock()
 			return match <-ch {
 				.Some(resp) => resp
-				.None => EdgeResponse.Text(502, "singleflight channel closed")
+				.None => edge_core.EdgeResponse.Text(502, "singleflight channel closed")
 			}
 		}
 		let call = box InflightCall{ waiters: [] }

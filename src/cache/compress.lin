@@ -5,6 +5,7 @@ import brotli
 import gzip
 import std.strings
 import zstd_pure
+import lin_edge.core as edge_core
 
 /// Negotiated compression algorithm.
 pub enum ContentEncoding {
@@ -149,7 +150,7 @@ pub fun IsAlreadyCompressedMime(contentType: String) -> Bool {
 }
 
 /// Compresses `raw` using the chosen `ContentEncoding` (`zstd`, `br`, or `gzip`).
-pub fun CompressBytes(enc: ContentEncoding, raw: List[U8]) -> List[U8] ! EdgeError {
+pub fun CompressBytes(enc: ContentEncoding, raw: List[U8]) -> List[U8] ! edge_core.EdgeError {
 	match enc {
 		.Identity => .Ok(raw)
 		.Gzip => .Ok(gzip.GzipCompress(raw))
@@ -157,39 +158,47 @@ pub fun CompressBytes(enc: ContentEncoding, raw: List[U8]) -> List[U8] ! EdgeErr
 		.Brotli => {
 			match brotli.Compress(raw.AsSlice()) {
 				.Ok(out) => .Ok(out)
-				.Err(e) => .Err(EdgeError.New(.Io, "brotli compress failed: " + e.ToString()))
+				.Err(e) => .Err(edge_core.EdgeError.New(.Io, "brotli compress failed: " + e.ToString()))
 			}
 		}
 	}
 }
 
 /// Decompresses `data` using the given `ContentEncoding` with a hard `maxOutputBytes` anti-bomb limit.
-pub fun DecompressBytesChecked(enc: ContentEncoding, data: List[U8], maxOutputBytes: I64) -> List[U8] ! EdgeError {
+pub fun DecompressBytesChecked(
+	enc: ContentEncoding,
+	data: List[U8],
+	maxOutputBytes: I64,
+) -> List[U8] ! edge_core.EdgeError {
 	match enc {
 		.Identity => .Ok(data)
 		.Gzip => {
 			match gzip.GzipDecompressWithLimit(data, maxOutputBytes) {
 				.Ok(out) => .Ok(out)
-				.Err(e) => .Err(EdgeError.New(.Io, "gzip decompress failed: " + e.ToString()))
+				.Err(e) => .Err(edge_core.EdgeError.New(.Io, "gzip decompress failed: " + e.ToString()))
 			}
 		}
 		.Zstd => {
 			match zstd_pure.DecompressWithLimit(data, maxOutputBytes) {
 				.Ok(out) => .Ok(out)
-				.Err(e) => .Err(EdgeError.New(.Io, "zstd decompress failed: " + e.ToString()))
+				.Err(e) => .Err(edge_core.EdgeError.New(.Io, "zstd decompress failed: " + e.ToString()))
 			}
 		}
 		.Brotli => {
 			match brotli.DecompressWithLimit(data.AsSlice(), maxOutputBytes) {
 				.Ok(out) => .Ok(out)
-				.Err(e) => .Err(EdgeError.New(.Io, "brotli decompress failed: " + e.ToString()))
+				.Err(e) => .Err(edge_core.EdgeError.New(.Io, "brotli decompress failed: " + e.ToString()))
 			}
 		}
 	}
 }
 
 /// Applies content-encoding negotiation to `resp` when body >= `minBytes` and compression saves space.
-pub fun MaybeCompressResponse(resp: EdgeResponse, acceptEncoding: String, minBytes: I64) -> EdgeResponse {
+pub fun MaybeCompressResponse(
+	resp: edge_core.EdgeResponse,
+	acceptEncoding: String,
+	minBytes: I64,
+) -> edge_core.EdgeResponse {
 	if resp.status == 204 || resp.status == 304 || resp.status == 206 {
 		return resp
 	}

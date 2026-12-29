@@ -10,16 +10,17 @@ import std.net
 import std.strings
 import std.time
 import tls
+import lin_edge.core as edge_core
+import lin_edge.routing as edge_routing
 
 /// Default body size threshold (256 KiB) above which requests/responses take the zero-buffer streaming path.
-pub const DEFAULT_STREAM_THRESHOLD_BYTES: I64 = 262_144
 
 /// Streaming chunk transfer buffer size (16 KiB).
 pub const STREAM_CHUNK_BYTES: I64 = 16384
 
 /// Parsed HTTP/1.1 request head (without materializing the full body into memory).
 pub struct ParsedHttp1Head {
-	pub request: EdgeRequest
+	pub request: edge_core.EdgeRequest
 	pub headerEndBytes: I64
 	pub hasContentLength: Bool
 	pub contentLength: I64
@@ -28,25 +29,29 @@ pub struct ParsedHttp1Head {
 
 /// Strictly parses ONLY the HTTP/1.1 request line + headers (enforcing all CL.CL / CL.TE / TE.CL /
 /// obs-fold / CTL / `maxBodyBytes` rules) without waiting for the entire request body to arrive.
-pub fun TryParseHttp1RequestHead(raw: Slice[U8], maxBodyBytes: I64, clientIp: String) -> ?ParsedHttp1Head ! EdgeError {
+pub fun TryParseHttp1RequestHead(
+	raw: Slice[U8],
+	maxBodyBytes: I64,
+	clientIp: String,
+) -> ?ParsedHttp1Head ! edge_core.EdgeError {
 	let total = raw.Len()
 	if total == 0 {
 		return .Ok(.None)
 	}
 	let headerEnd = bytes.FindBytesSlice(raw, "\r\n\r\n".Bytes())
 	if headerEnd < 0 {
-		if total > MAX_REQUEST_LINE_BYTES + MAX_HEADERS * 256 {
-			return .Err(EdgeError.New(.BadRequest, "HTTP header section exceeds maximum size"))
+		if total > edge_core.MAX_REQUEST_LINE_BYTES + edge_core.MAX_HEADERS * 256 {
+			return .Err(edge_core.EdgeError.New(.BadRequest, "HTTP header section exceeds maximum size"))
 		}
 		return .Ok(.None)
 	}
-	let lineEnd = FindCrlfFrom(raw, 0)
-	if lineEnd <= 0 || lineEnd > MAX_REQUEST_LINE_BYTES {
-		return .Err(EdgeError.New(.BadRequest, "invalid or oversized HTTP request line"))
+	let lineEnd = edge_core.FindCrlfFrom(raw, 0)
+	if lineEnd <= 0 || lineEnd > edge_core.MAX_REQUEST_LINE_BYTES {
+		return .Err(edge_core.EdgeError.New(.BadRequest, "invalid or oversized HTTP request line"))
 	}
 	let reqLineSlice = raw[0..lineEnd]
-	if ContainsCtlOrCrLf(reqLineSlice) {
-		return .Err(EdgeError.New(.SmugglingBlocked, "control character in HTTP request line"))
+	if edge_core.ContainsCtlOrCrLf(reqLineSlice) {
+		return .Err(edge_core.EdgeError.New(.SmugglingBlocked, "control character in HTTP request line"))
 	}
 	var sp1: I64 = -1
 	var sp2: I64 = -1
@@ -66,28 +71,28 @@ pub fun TryParseHttp1RequestHead(raw: Slice[U8], maxBodyBytes: I64, clientIp: St
 		ri += 1
 	}
 	if sp1 <= 0 || sp2 <= sp1 + 1 || lineEnd - sp2 <= 1 {
-		return .Err(EdgeError.New(.BadRequest, "malformed HTTP request line"))
+		return .Err(edge_core.EdgeError.New(.BadRequest, "malformed HTTP request line"))
 	}
 	let methodSlice = reqLineSlice[0..sp1]
 	if methodSlice.Len() > 16 {
-		return .Err(EdgeError.New(.BadRequest, "empty or invalid HTTP method/target"))
+		return .Err(edge_core.EdgeError.New(.BadRequest, "empty or invalid HTTP method/target"))
 	}
-	let method = match MatchKnownMethod(methodSlice) {
+	let method = match edge_core.MatchKnownMethod(methodSlice) {
 		.Some(m) => m
 		.None => {
 			var mi: I64 = 0
 			for mi < methodSlice.Len() {
-				if !IsHttpTokenByte(methodSlice[mi]) {
-					return .Err(EdgeError.New(.BadRequest, "illegal character in HTTP method"))
+				if !edge_core.IsHttpTokenByte(methodSlice[mi]) {
+					return .Err(edge_core.EdgeError.New(.BadRequest, "illegal character in HTTP method"))
 				}
 				mi += 1
 			}
 			String.FromBytes(methodSlice)
 		}
 	}
-	let version = match MatchKnownVersion(reqLineSlice[sp2 + 1..lineEnd]) {
+	let version = match edge_core.MatchKnownVersion(reqLineSlice[sp2 + 1..lineEnd]) {
 		.Some(v) => v
-		.None => return .Err(EdgeError.New(.BadRequest, "unsupported HTTP version"))
+		.None => return .Err(edge_core.EdgeError.New(.BadRequest, "unsupported HTTP version"))
 	}
 	let target = String.FromBytes(reqLineSlice[sp1 + 1..sp2])
 	let path = if qi >= 0 {
@@ -110,23 +115,23 @@ pub fun TryParseHttp1RequestHead(raw: Slice[U8], maxBodyBytes: I64, clientIp: St
 	var isChunked = false
 
 	for pos < headerEnd {
-		let nextEnd = FindCrlfFrom(raw, pos)
+		let nextEnd = edge_core.FindCrlfFrom(raw, pos)
 		if nextEnd < 0 || nextEnd > headerEnd {
-			return .Err(EdgeError.New(.BadRequest, "malformed HTTP header framing"))
+			return .Err(edge_core.EdgeError.New(.BadRequest, "malformed HTTP header framing"))
 		}
-		if nextEnd - pos > MAX_HEADER_LINE_BYTES {
-			return .Err(EdgeError.New(.BadRequest, "HTTP header line exceeds limit"))
+		if nextEnd - pos > edge_core.MAX_HEADER_LINE_BYTES {
+			return .Err(edge_core.EdgeError.New(.BadRequest, "HTTP header line exceeds limit"))
 		}
 		headerCount += 1
-		if headerCount > MAX_HEADERS {
-			return .Err(EdgeError.New(.BadRequest, "too many HTTP headers"))
+		if headerCount > edge_core.MAX_HEADERS {
+			return .Err(edge_core.EdgeError.New(.BadRequest, "too many HTTP headers"))
 		}
 		let lineSlice = raw[pos..nextEnd]
-		if ContainsCtlOrCrLf(lineSlice) {
-			return .Err(EdgeError.New(.SmugglingBlocked, "control/NUL byte inside HTTP header"))
+		if edge_core.ContainsCtlOrCrLf(lineSlice) {
+			return .Err(edge_core.EdgeError.New(.SmugglingBlocked, "control/NUL byte inside HTTP header"))
 		}
 		if lineSlice.Len() == 0 || lineSlice[0] == b' ' || lineSlice[0] == b'\t' {
-			return .Err(EdgeError.New(.SmugglingBlocked, "obs-fold header continuation rejected"))
+			return .Err(edge_core.EdgeError.New(.SmugglingBlocked, "obs-fold header continuation rejected"))
 		}
 		var colonIdx: I64 = -1
 		var ci: I64 = 0
@@ -135,16 +140,16 @@ pub fun TryParseHttp1RequestHead(raw: Slice[U8], maxBodyBytes: I64, clientIp: St
 				colonIdx = ci
 				break
 			}
-			if !IsHttpTokenByte(lineSlice[ci]) {
-				return .Err(EdgeError.New(.SmugglingBlocked, "invalid character in HTTP header name"))
+			if !edge_core.IsHttpTokenByte(lineSlice[ci]) {
+				return .Err(edge_core.EdgeError.New(.SmugglingBlocked, "invalid character in HTTP header name"))
 			}
 			ci += 1
 		}
 		if colonIdx <= 0 {
-			return .Err(EdgeError.New(.BadRequest, "HTTP header missing colon"))
+			return .Err(edge_core.EdgeError.New(.BadRequest, "HTTP header missing colon"))
 		}
 		let nameSlice = lineSlice[0..colonIdx]
-		let nameLower = match MatchKnownLowerHeader(nameSlice) {
+		let nameLower = match edge_core.MatchKnownLowerHeader(nameSlice) {
 			.Some(k) => k
 			.None => String.FromBytes(nameSlice).ToAsciiLower()
 		}
@@ -160,36 +165,36 @@ pub fun TryParseHttp1RequestHead(raw: Slice[U8], maxBodyBytes: I64, clientIp: St
 
 		if nameLower == "content-length" {
 			if seenCl {
-				return .Err(EdgeError.New(.SmugglingBlocked, "duplicate Content-Length header rejected (CL.CL)"))
+				return .Err(edge_core.EdgeError.New(.SmugglingBlocked, "duplicate Content-Length header rejected (CL.CL)"))
 			}
 			if seenTe {
-				return .Err(EdgeError.New(.SmugglingBlocked, "Transfer-Encoding + Content-Length rejected (TE.CL)"))
+				return .Err(edge_core.EdgeError.New(.SmugglingBlocked, "Transfer-Encoding + Content-Length rejected (TE.CL)"))
 			}
-			match ParseStrictDecimalI64(val) {
+			match edge_core.ParseStrictDecimalI64(val) {
 				.Some(cl) => {
 					if cl > maxBodyBytes {
-						return .Err(EdgeError.New(.PayloadTooLarge, "Content-Length exceeds maxBodyBytes"))
+						return .Err(edge_core.EdgeError.New(.PayloadTooLarge, "Content-Length exceeds maxBodyBytes"))
 					}
 					seenCl = true
 					contentLen = cl
 				}
-				.None => return .Err(EdgeError.New(.SmugglingBlocked, "invalid Content-Length value"))
+				.None => return .Err(edge_core.EdgeError.New(.SmugglingBlocked, "invalid Content-Length value"))
 			}
 		} else if nameLower == "transfer-encoding" {
 			if seenCl {
-				return .Err(EdgeError.New(.SmugglingBlocked, "Content-Length + Transfer-Encoding rejected (CL.TE)"))
+				return .Err(edge_core.EdgeError.New(.SmugglingBlocked, "Content-Length + Transfer-Encoding rejected (CL.TE)"))
 			}
 			if seenTe {
-				return .Err(EdgeError.New(.SmugglingBlocked, "duplicate Transfer-Encoding header rejected"))
+				return .Err(edge_core.EdgeError.New(.SmugglingBlocked, "duplicate Transfer-Encoding header rejected"))
 			}
 			if val.ToAsciiLower() != "chunked" {
-				return .Err(EdgeError.New(.SmugglingBlocked, "unsupported or obfuscated Transfer-Encoding rejected"))
+				return .Err(edge_core.EdgeError.New(.SmugglingBlocked, "unsupported or obfuscated Transfer-Encoding rejected"))
 			}
 			seenTe = true
 			isChunked = true
 		}
 		if nameLower == "host" && headers.Has("host") {
-			return .Err(EdgeError.New(.SmugglingBlocked, "duplicate Host header rejected"))
+			return .Err(edge_core.EdgeError.New(.SmugglingBlocked, "duplicate Host header rejected"))
 		}
 		if headers.Has(nameLower) {
 			headers.Set(nameLower, headers.GetOr(nameLower, "") + ", " + val)
@@ -199,7 +204,7 @@ pub fun TryParseHttp1RequestHead(raw: Slice[U8], maxBodyBytes: I64, clientIp: St
 		pos = nextEnd + 2
 	}
 	if version == "HTTP/1.1" && !headers.Has("host") {
-		return .Err(EdgeError.New(.BadRequest, "HTTP/1.1 request missing Host header"))
+		return .Err(edge_core.EdgeError.New(.BadRequest, "HTTP/1.1 request missing Host header"))
 	}
 	let connRaw = headers.GetOr("connection", "")
 	let keepAlive = if version == "HTTP/1.1" {
@@ -208,7 +213,7 @@ pub fun TryParseHttp1RequestHead(raw: Slice[U8], maxBodyBytes: I64, clientIp: St
 		connRaw.ToAsciiLower().Contains("keep-alive")
 	}
 	.Ok(.Some(ParsedHttp1Head{
-		request: EdgeRequest{
+		request: edge_core.EdgeRequest{
 			method: method
 			target: target
 			path: path
@@ -244,7 +249,7 @@ fun BuildStreamingUpstreamHead(
 	sb.Append("Connection: close\r\n")
 	var xff = req.clientIp
 	for k in req.headers.Keys() {
-		if k == "host" || IsHopByHopHeader(k) || k == "content-length" ||
+		if k == "host" || edge_routing.IsHopByHopHeader(k) || k == "content-length" ||
 				(traceparent.Len() > 0 && k == "traceparent") {
 			continue
 		}
@@ -260,7 +265,7 @@ fun BuildStreamingUpstreamHead(
 		sb.Append(v)
 		sb.Append("\r\n")
 	}
-	if traceparent.Len() > 0 && !ContainsCtlOrCrLf(traceparent.Bytes()) {
+	if traceparent.Len() > 0 && !edge_core.ContainsCtlOrCrLf(traceparent.Bytes()) {
 		sb.Append("traceparent: ")
 		sb.Append(traceparent)
 		sb.Append("\r\n")
@@ -303,51 +308,51 @@ fun ReadAndSanitizeUpstreamRespHead(
 	var upConn: net.TcpStream,
 	maxBodyBytes: I64,
 	traceparent: String,
-) -> ParsedUpstreamRespHead ! EdgeError {
+) -> ParsedUpstreamRespHead ! edge_core.EdgeError {
 	let raw = List[U8].WithCapacity(1024)
 	let delim = "\r\n\r\n".Bytes()
 	var hdrEnd: I64 = -1
 	for hdrEnd < 0 {
 		let rem = 65536 - raw.Len()
 		if rem <= 0 {
-			return .Err(EdgeError.New(.UpstreamError, "upstream streaming response headers exceed 64 KiB"))
+			return .Err(edge_core.EdgeError.New(.UpstreamError, "upstream streaming response headers exceed 64 KiB"))
 		}
 		let chunk = if rem > 4096 { 4096 } else { rem }
 		match upConn.Read(raw, chunk) {
 			.Ok(n) => {
 				if n == 0 {
-					return .Err(EdgeError.New(.UpstreamError, "upstream EOF before streaming response headers"))
+					return .Err(edge_core.EdgeError.New(.UpstreamError, "upstream EOF before streaming response headers"))
 				}
 			}
-			.Err(e) => return .Err(EdgeError.New(.UpstreamError, "upstream header read failed: " + e.ToString()))
+			.Err(e) => return .Err(edge_core.EdgeError.New(.UpstreamError, "upstream header read failed: " + e.ToString()))
 		}
 		hdrEnd = bytes.FindBytesSlice(raw.AsSlice(), delim)
 	}
 	let rawSlice = raw.AsSlice()
-	let lineEnd = FindCrlfFrom(rawSlice, 0)
+	let lineEnd = edge_core.FindCrlfFrom(rawSlice, 0)
 	if lineEnd <= 0 {
-		return .Err(EdgeError.New(.UpstreamError, "malformed upstream streaming status line"))
+		return .Err(edge_core.EdgeError.New(.UpstreamError, "malformed upstream streaming status line"))
 	}
 	let statusLine = String.FromBytes(rawSlice[0..lineEnd])
 	let sp1 = match statusLine.IndexOf(" ") {
 		.Some(i) => i
-		.None => return .Err(EdgeError.New(.UpstreamError, "malformed upstream streaming status line"))
+		.None => return .Err(edge_core.EdgeError.New(.UpstreamError, "malformed upstream streaming status line"))
 	}
 	let rest = statusLine.Slice(sp1 + 1, statusLine.Len())
 	let codeStr = match rest.IndexOf(" ") {
 		.Some(i) => rest.Slice(0, i)
 		.None => rest
 	}
-	let status = match ParseStrictDecimalI64(codeStr) {
+	let status = match edge_core.ParseStrictDecimalI64(codeStr) {
 		.Some(c) => c
-		.None => return .Err(EdgeError.New(.UpstreamError, "invalid upstream streaming status code"))
+		.None => return .Err(edge_core.EdgeError.New(.UpstreamError, "invalid upstream streaming status code"))
 	}
 
 	let sb = StringBuilder.WithCapacity(512)
 	sb.Append("HTTP/1.1 ")
 	sb.Append(status.ToString())
 	sb.Append(" ")
-	sb.Append(HttpReasonPhrase(status))
+	sb.Append(edge_core.HttpReasonPhrase(status))
 	sb.Append("\r\n")
 
 	var seenCl = false
@@ -356,12 +361,12 @@ fun ReadAndSanitizeUpstreamRespHead(
 	var isChunked = false
 	var pos = lineEnd + 2
 	for pos < hdrEnd {
-		let nextEnd = FindCrlfFrom(rawSlice, pos)
+		let nextEnd = edge_core.FindCrlfFrom(rawSlice, pos)
 		if nextEnd < 0 || nextEnd > hdrEnd {
 			break
 		}
-		if ContainsCtlOrCrLf(rawSlice[pos..nextEnd]) {
-			return .Err(EdgeError.New(.SmugglingBlocked, "control char in upstream streaming response header"))
+		if edge_core.ContainsCtlOrCrLf(rawSlice[pos..nextEnd]) {
+			return .Err(edge_core.EdgeError.New(.SmugglingBlocked, "control char in upstream streaming response header"))
 		}
 		let line = String.FromBytes(rawSlice[pos..nextEnd])
 		if let .Some(col) = line.IndexOf(":") {
@@ -370,23 +375,23 @@ fun ReadAndSanitizeUpstreamRespHead(
 			let val = line.Slice(col + 1, line.Len()).Trim()
 			if lower == "content-length" {
 				if seenTe || seenCl {
-					return .Err(EdgeError.New(.UpstreamError, "ambiguous upstream streaming CL/TE headers"))
+					return .Err(edge_core.EdgeError.New(.UpstreamError, "ambiguous upstream streaming CL/TE headers"))
 				}
-				clVal = match ParseStrictDecimalI64(val) {
+				clVal = match edge_core.ParseStrictDecimalI64(val) {
 					.Some(n) => n
-					.None => return .Err(EdgeError.New(.UpstreamError, "invalid upstream Content-Length"))
+					.None => return .Err(edge_core.EdgeError.New(.UpstreamError, "invalid upstream Content-Length"))
 				}
 				if clVal > maxBodyBytes {
-					return .Err(EdgeError.New(.PayloadTooLarge, "upstream Content-Length exceeds maxBodyBytes"))
+					return .Err(edge_core.EdgeError.New(.PayloadTooLarge, "upstream Content-Length exceeds maxBodyBytes"))
 				}
 				seenCl = true
 			} else if lower == "transfer-encoding" {
 				if seenCl || seenTe || val.ToAsciiLower() != "chunked" {
-					return .Err(EdgeError.New(.UpstreamError, "ambiguous or unsupported upstream Transfer-Encoding"))
+					return .Err(edge_core.EdgeError.New(.UpstreamError, "ambiguous or unsupported upstream Transfer-Encoding"))
 				}
 				seenTe = true
 				isChunked = true
-			} else if !IsHopByHopHeader(lower) {
+			} else if !edge_routing.IsHopByHopHeader(lower) {
 				sb.Append(name)
 				sb.Append(": ")
 				sb.Append(val)
@@ -404,7 +409,7 @@ fun ReadAndSanitizeUpstreamRespHead(
 	}
 	sb.Append("X-Cache: BYPASS\r\n")
 	sb.Append("X-Edge-Stream: true\r\n")
-	if traceparent.Len() > 0 && !ContainsCtlOrCrLf(traceparent.Bytes()) {
+	if traceparent.Len() > 0 && !edge_core.ContainsCtlOrCrLf(traceparent.Bytes()) {
 		sb.Append("traceparent: ")
 		sb.Append(traceparent)
 		sb.Append("\r\n")
@@ -436,32 +441,32 @@ fun ReadAndSanitizeUpstreamRespHead(
 pub fun StreamForwardTcpToUpstream(
 	var clientConn: net.TcpStream,
 	initialBodyBytes: Slice[U8],
-	pool: UpstreamPool,
+	pool: edge_routing.UpstreamPool,
 	head: ParsedHttp1Head,
 	maxBodyBytes: I64,
 	traceparent: String,
-) -> I64 ! EdgeError {
+) -> I64 ! edge_core.EdgeError {
 	if head.hasContentLength && head.contentLength > maxBodyBytes {
-		return .Err(EdgeError.New(.PayloadTooLarge, "streaming request exceeds maxBodyBytes"))
+		return .Err(edge_core.EdgeError.New(.PayloadTooLarge, "streaming request exceeds maxBodyBytes"))
 	}
 	let picked = match pool.PickNodeTarget() {
 		.Some(p) => p
-		.None => return .Err(EdgeError.New(.UpstreamError, "no healthy upstream targets"))
+		.None => return .Err(edge_core.EdgeError.New(.UpstreamError, "no healthy upstream targets"))
 	}
-	try ValidateUpstreamHost(picked.0, pool.AllowLoopback())
+	try edge_core.ValidateUpstreamHost(picked.0, pool.AllowLoopback())
 	let addrStr = picked.1
 	let addr = match net.SocketAddr.Parse(addrStr) {
 		.Some(a) => a
 		.None => {
 			pool.FinishNodeTarget(addrStr, false)
-			return .Err(EdgeError.New(.UpstreamError, "invalid streaming upstream addr"))
+			return .Err(edge_core.EdgeError.New(.UpstreamError, "invalid streaming upstream addr"))
 		}
 	}
 	var upConn = match net.TcpStream.Connect(addr) {
 		.Ok(s) => s
 		.Err(e) => {
 			pool.FinishNodeTarget(addrStr, false)
-			return .Err(EdgeError.New(.UpstreamError, "streaming upstream connect failed: " + e.ToString()))
+			return .Err(edge_core.EdgeError.New(.UpstreamError, "streaming upstream connect failed: " + e.ToString()))
 		}
 	}
 	defer upConn.Close()
@@ -471,7 +476,7 @@ pub fun StreamForwardTcpToUpstream(
 	let upHeadWire = BuildStreamingUpstreamHead(head, addrStr, traceparent, "http")
 	if !WriteAllTcp(var upConn, upHeadWire.AsSlice()) {
 		pool.FinishNodeTarget(addrStr, false)
-		return .Err(EdgeError.New(.UpstreamError, "failed writing streaming request headers"))
+		return .Err(edge_core.EdgeError.New(.UpstreamError, "failed writing streaming request headers"))
 	}
 
 	// 1. Stream request body in 16 KiB bounded chunks.
@@ -485,7 +490,7 @@ pub fun StreamForwardTcpToUpstream(
 			}
 			if !WriteAllTcp(var upConn, initialBodyBytes[0..take]) {
 				pool.FinishNodeTarget(addrStr, false)
-				return .Err(EdgeError.New(.UpstreamError, "failed streaming initial request body"))
+				return .Err(edge_core.EdgeError.New(.UpstreamError, "failed streaming initial request body"))
 			}
 			sent += take
 		}
@@ -502,17 +507,17 @@ pub fun StreamForwardTcpToUpstream(
 				.Ok(n) => {
 					if n == 0 {
 						pool.FinishNodeTarget(addrStr, false)
-						return .Err(EdgeError.New(.BadRequest, "client EOF mid streaming request body"))
+						return .Err(edge_core.EdgeError.New(.BadRequest, "client EOF mid streaming request body"))
 					}
 					if !WriteAllTcp(var upConn, chunkBuf.AsSlice()) {
 						pool.FinishNodeTarget(addrStr, false)
-						return .Err(EdgeError.New(.UpstreamError, "failed streaming request body chunk"))
+						return .Err(edge_core.EdgeError.New(.UpstreamError, "failed streaming request body chunk"))
 					}
 					sent += n
 				}
 				.Err(e) => {
 					pool.FinishNodeTarget(addrStr, false)
-					return .Err(EdgeError.New(.Io, "client streaming read error: " + e.ToString()))
+					return .Err(edge_core.EdgeError.New(.Io, "client streaming read error: " + e.ToString()))
 				}
 			}
 		}
@@ -528,13 +533,13 @@ pub fun StreamForwardTcpToUpstream(
 	}
 	if !WriteAllTcp(var clientConn, respHead.headerWire.AsSlice()) {
 		pool.FinishNodeTarget(addrStr, false)
-		return .Err(EdgeError.New(.Io, "failed writing streaming response headers to client"))
+		return .Err(edge_core.EdgeError.New(.Io, "failed writing streaming response headers to client"))
 	}
 	var streamedResp: I64 = 0
 	if respHead.leftover.Len() > 0 {
 		if respHead.leftover.Len() > maxBodyBytes {
 			pool.FinishNodeTarget(addrStr, false)
-			return .Err(EdgeError.New(.PayloadTooLarge, "streaming response exceeds maxBodyBytes"))
+			return .Err(edge_core.EdgeError.New(.PayloadTooLarge, "streaming response exceeds maxBodyBytes"))
 		}
 		if !WriteAllTcp(var clientConn, respHead.leftover.AsSlice()) {
 			pool.FinishNodeTarget(addrStr, true)
@@ -555,7 +560,7 @@ pub fun StreamForwardTcpToUpstream(
 		let remainCap = maxWireResp - streamedResp
 		if remainCap <= 0 {
 			pool.FinishNodeTarget(addrStr, false)
-			return .Err(EdgeError.New(.PayloadTooLarge, "streaming upstream response exceeded maxBodyBytes"))
+			return .Err(edge_core.EdgeError.New(.PayloadTooLarge, "streaming upstream response exceeded maxBodyBytes"))
 		}
 		var want = if remainCap > STREAM_CHUNK_BYTES {
 			STREAM_CHUNK_BYTES
@@ -591,32 +596,32 @@ pub fun StreamForwardTcpToUpstream(
 pub fun StreamForwardTlsToUpstream(
 	var clientTls: tls.TlsStream,
 	initialBodyBytes: Slice[U8],
-	pool: UpstreamPool,
+	pool: edge_routing.UpstreamPool,
 	head: ParsedHttp1Head,
 	maxBodyBytes: I64,
 	traceparent: String,
-) -> I64 ! EdgeError {
+) -> I64 ! edge_core.EdgeError {
 	if head.hasContentLength && head.contentLength > maxBodyBytes {
-		return .Err(EdgeError.New(.PayloadTooLarge, "streaming request exceeds maxBodyBytes"))
+		return .Err(edge_core.EdgeError.New(.PayloadTooLarge, "streaming request exceeds maxBodyBytes"))
 	}
 	let picked = match pool.PickNodeTarget() {
 		.Some(p) => p
-		.None => return .Err(EdgeError.New(.UpstreamError, "no healthy upstream targets"))
+		.None => return .Err(edge_core.EdgeError.New(.UpstreamError, "no healthy upstream targets"))
 	}
-	try ValidateUpstreamHost(picked.0, pool.AllowLoopback())
+	try edge_core.ValidateUpstreamHost(picked.0, pool.AllowLoopback())
 	let addrStr = picked.1
 	let addr = match net.SocketAddr.Parse(addrStr) {
 		.Some(a) => a
 		.None => {
 			pool.FinishNodeTarget(addrStr, false)
-			return .Err(EdgeError.New(.UpstreamError, "invalid streaming upstream addr"))
+			return .Err(edge_core.EdgeError.New(.UpstreamError, "invalid streaming upstream addr"))
 		}
 	}
 	var upConn = match net.TcpStream.Connect(addr) {
 		.Ok(s) => s
 		.Err(e) => {
 			pool.FinishNodeTarget(addrStr, false)
-			return .Err(EdgeError.New(.UpstreamError, "streaming upstream connect failed: " + e.ToString()))
+			return .Err(edge_core.EdgeError.New(.UpstreamError, "streaming upstream connect failed: " + e.ToString()))
 		}
 	}
 	defer upConn.Close()
@@ -626,7 +631,7 @@ pub fun StreamForwardTlsToUpstream(
 	let upHeadWire = BuildStreamingUpstreamHead(head, addrStr, traceparent, "https")
 	if !WriteAllTcp(var upConn, upHeadWire.AsSlice()) {
 		pool.FinishNodeTarget(addrStr, false)
-		return .Err(EdgeError.New(.UpstreamError, "failed writing streaming request headers"))
+		return .Err(edge_core.EdgeError.New(.UpstreamError, "failed writing streaming request headers"))
 	}
 	if head.hasContentLength && head.contentLength > 0 {
 		var sent: I64 = 0
@@ -638,7 +643,7 @@ pub fun StreamForwardTlsToUpstream(
 			}
 			if !WriteAllTcp(var upConn, initialBodyBytes[0..take]) {
 				pool.FinishNodeTarget(addrStr, false)
-				return .Err(EdgeError.New(.UpstreamError, "failed streaming initial TLS request body"))
+				return .Err(edge_core.EdgeError.New(.UpstreamError, "failed streaming initial TLS request body"))
 			}
 			sent += take
 		}
@@ -653,16 +658,16 @@ pub fun StreamForwardTlsToUpstream(
 				.Ok(bs) => bs
 				.Err(e) => {
 					pool.FinishNodeTarget(addrStr, false)
-					return .Err(EdgeError.New(.Io, "TLS client streaming read error: " + e))
+					return .Err(edge_core.EdgeError.New(.Io, "TLS client streaming read error: " + e))
 				}
 			}
 			if chunk.Len() == 0 {
 				pool.FinishNodeTarget(addrStr, false)
-				return .Err(EdgeError.New(.BadRequest, "TLS client EOF mid streaming request body"))
+				return .Err(edge_core.EdgeError.New(.BadRequest, "TLS client EOF mid streaming request body"))
 			}
 			if !WriteAllTcp(var upConn, chunk.AsSlice()) {
 				pool.FinishNodeTarget(addrStr, false)
-				return .Err(EdgeError.New(.UpstreamError, "failed streaming TLS request chunk"))
+				return .Err(edge_core.EdgeError.New(.UpstreamError, "failed streaming TLS request chunk"))
 			}
 			sent += chunk.Len()
 		}
@@ -679,14 +684,14 @@ pub fun StreamForwardTlsToUpstream(
 		.Ok(_) => {}
 		.Err(e) => {
 			pool.FinishNodeTarget(addrStr, false)
-			return .Err(EdgeError.New(.Io, "TLS client response header write error: " + e))
+			return .Err(edge_core.EdgeError.New(.Io, "TLS client response header write error: " + e))
 		}
 	}
 	var streamedResp: I64 = 0
 	if respHead.leftover.Len() > 0 {
 		if respHead.leftover.Len() > maxBodyBytes {
 			pool.FinishNodeTarget(addrStr, false)
-			return .Err(EdgeError.New(.PayloadTooLarge, "streaming response exceeds maxBodyBytes"))
+			return .Err(edge_core.EdgeError.New(.PayloadTooLarge, "streaming response exceeds maxBodyBytes"))
 		}
 		match clientTls.WriteAll(respHead.leftover) {
 			.Ok(_) => {}
@@ -710,7 +715,7 @@ pub fun StreamForwardTlsToUpstream(
 		let remainCap = maxWireResp - streamedResp
 		if remainCap <= 0 {
 			pool.FinishNodeTarget(addrStr, false)
-			return .Err(EdgeError.New(.PayloadTooLarge, "streaming TLS upstream response exceeded maxBodyBytes"))
+			return .Err(edge_core.EdgeError.New(.PayloadTooLarge, "streaming TLS upstream response exceeded maxBodyBytes"))
 		}
 		var want = if remainCap > STREAM_CHUNK_BYTES {
 			STREAM_CHUNK_BYTES
@@ -740,4 +745,22 @@ pub fun StreamForwardTlsToUpstream(
 	}
 	pool.FinishNodeTarget(addrStr, respHead.status < 500)
 	.Ok(respHead.status)
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+internal fun WriteAllTcp(var stream: net.TcpStream, data: Slice[U8]) -> Bool {
+	var pos: I64 = 0
+	let n = data.Len()
+	for pos < n {
+		match stream.Write(data[pos..n]) {
+			.Ok(w) => {
+				if w <= 0 {
+					return false
+				}
+				pos += w
+			}
+			.Err(_) => return false
+		}
+	}
+	true
 }

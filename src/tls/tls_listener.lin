@@ -8,35 +8,51 @@ import std.net
 import std.time
 import tlcp
 import tls
+import lin_edge.core as edge_core
+import lin_edge.ops as edge_ops
+import lin_edge.proxy as edge_proxy
+import lin_edge.routing as edge_routing
+
+/// Decoupled engine hooks passed into `Tls13Listener` and `TlcpListener` so `lin_edge.tls`
+/// never depends on `lin_edge.server` (strictly acyclic DAG).
+pub struct TlsEngineHooks {
+	pub certs: CertManager
+	pub configStore: edge_core.ConfigStore
+	pub metrics: edge_ops.EdgeMetrics
+	pub tracer: edge_ops.EdgeTracer
+	pub wsLimits: edge_proxy.WebSocketProxyLimits
+	pub resolveUpstream: (String) -> ?struct(String, edge_routing.UpstreamPool, String)
+	pub handleRequest: (edge_core.EdgeRequest, String) -> edge_core.EdgeResponse
+}
 
 /// Production TLS 1.3 (+ optional mTLS) listener backed by pure-Lin `lin-community/tls`.
-/// Each accepted connection loads the latest `engine.certs.ActiveTls13Config()` snapshot
+/// Each accepted connection loads the latest `hooks.certs.ActiveTls13Config()` snapshot
 /// for zero-downtime certificate hot-swap.
-pub struct EdgeTlsServer {
-	engine: EdgeEngine
+pub struct Tls13Listener {
+	hooks: TlsEngineHooks
 	listener: net.TcpListener
 	boundPort: U16
 	stopped: ^atomic.Bool
 }
 
-def EdgeTlsServer {
-	/// Binds `listenAddr` for HTTPS (TLS 1.3 + optional mTLS). Fails closed if `engine.certs`
+def Tls13Listener {
+	/// Binds `listenAddr` for HTTPS (TLS 1.3 + optional mTLS). Fails closed if `hooks.certs`
 	/// does not yet have an active validated `TlsServerConfig` installed.
-	pub fun Bind(engine: EdgeEngine, listenAddr: String) -> EdgeTlsServer ! EdgeError {
-		if engine.certs.ActiveTls13Config().IsNone() {
-			return .Err(EdgeError.New(.ConfigError, "cannot bind EdgeTlsServer without an active TLS 1.3 certificate"))
+	pub fun Bind(hooks: TlsEngineHooks, listenAddr: String) -> Tls13Listener ! edge_core.EdgeError {
+		if hooks.certs.ActiveTls13Config().IsNone() {
+			return .Err(edge_core.EdgeError.New(.ConfigError, "cannot bind Tls13Listener without an active TLS 1.3 certificate"))
 		}
 		let addr = match net.SocketAddr.Parse(listenAddr) {
 			.Some(a) => a
-			.None => return .Err(EdgeError.New(.ConfigError, "invalid TLS listenAddr: " + listenAddr))
+			.None => return .Err(edge_core.EdgeError.New(.ConfigError, "invalid TLS listenAddr: " + listenAddr))
 		}
 		let ln = match net.TcpListener.Listen(addr) {
 			.Ok(l) => l
-			.Err(e) => return .Err(EdgeError.New(.Io, "TLS listen failed: " + e.ToString()))
+			.Err(e) => return .Err(edge_core.EdgeError.New(.Io, "TLS listen failed: " + e.ToString()))
 		}
 		let port = ln.Port()
-		.Ok(EdgeTlsServer{
-			engine: engine
+		.Ok(Tls13Listener{
+			hooks: hooks
 			listener: ln
 			boundPort: port
 			stopped: box atomic.Bool.New(false)
@@ -62,8 +78,8 @@ def EdgeTlsServer {
 						c.Close()
 						break
 					}
-					let eng = self.engine
-					_ = spawn { HandleTls13Connection(eng, tcp) }
+					let h = self.hooks
+					_ = spawn { HandleTls13Connection(h, tcp) }
 				}
 				.Err(_) => {
 					if (*self.stopped).Load() {
@@ -82,8 +98,8 @@ def EdgeTlsServer {
 	}
 }
 
-fun HandleTls13Connection(engine: EdgeEngine, tcp0: net.TcpStream) {
-	let srvCfg = match engine.certs.ActiveTls13Config() {
+fun HandleTls13Connection(hooks: TlsEngineHooks, tcp0: net.TcpStream) {
+	let srvCfg = match hooks.certs.ActiveTls13Config() {
 		.Some(c) => c
 		.None => {
 			var t = tcp0
@@ -98,7 +114,7 @@ fun HandleTls13Connection(engine: EdgeEngine, tcp0: net.TcpStream) {
 	var tlsStream = match tls.TlsServer.Accept(tcp0, srvCfg) {
 		.Ok(s) => s
 		.Err(_) => {
-			engine.metrics.blockedTotal.Inc()
+			hooks.metrics.blockedTotal.Inc()
 			var t = tcp0
 			t.Close()
 			return
@@ -112,67 +128,72 @@ fun HandleTls13Connection(engine: EdgeEngine, tcp0: net.TcpStream) {
 		.Some(c) => c.subjectCn
 		.None => ""
 	}
-	let cfg = engine.configStore.Current()
+	let cfg = hooks.configStore.Current()
 	let maxBody = cfg.maxBodyBytes
 	let streamThreshold = if cfg.streamThresholdBytes > 0 {
 		cfg.streamThresholdBytes
 	} else {
-		DEFAULT_STREAM_THRESHOLD_BYTES
+		edge_core.DEFAULT_STREAM_THRESHOLD_BYTES
 	}
-	let maxRxBytes = MAX_REQUEST_LINE_BYTES + MAX_HEADERS * 256 + maxBody * 2 + 8192
+	let maxRxBytes = edge_core.MAX_REQUEST_LINE_BYTES + edge_core.MAX_HEADERS * 256 + maxBody * 2 + 8192
 	let rxBuf = List[U8].WithCapacity(4096)
 	let txBuf = List[U8].WithCapacity(4096)
 	var handled: I64 = 0
 
-	for handled < MAX_KEEPALIVE_REQUESTS {
-		let headOpt = match TryParseHttp1RequestHead(rxBuf.AsSlice(), maxBody, clientIp) {
+	for handled < edge_core.MAX_KEEPALIVE_REQUESTS {
+		let headOpt = match edge_proxy.TryParseHttp1RequestHead(rxBuf.AsSlice(), maxBody, clientIp) {
 			.Ok(opt) => opt
 			.Err(e) => {
-				engine.metrics.blockedTotal.Inc()
+				hooks.metrics.blockedTotal.Inc()
 				let code = if e.kind == .PayloadTooLarge { 413 } else { 400 }
 				txBuf.Clear()
-				SerializeHttp1ResponseInto(txBuf, EdgeResponse.Text(code, e.message), false, false)
+				edge_core.SerializeHttp1ResponseInto(txBuf, edge_core.EdgeResponse.Text(code, e.message), false, false)
 				_ = tlsStream.WriteAll(txBuf)
 				return
 			}
 		}
 		if let .Some(head) = headOpt {
 			_ = head.request.headers.Delete("x-tls-client-cn")
-			if peerClientCn.Len() > 0 && !ContainsCtlOrCrLf(peerClientCn.Bytes()) {
+			if peerClientCn.Len() > 0 && !edge_core.ContainsCtlOrCrLf(peerClientCn.Bytes()) {
 				head.request.headers.Set("x-tls-client-cn", peerClientCn)
 			}
-			if IsWebSocketUpgradeRequest(head.request) {
-				if let .Some(upRoute) = engine.ResolveUpstreamRoute(head.request.path) {
-					let trace = engine.tracer.StartRequestSpan(head.request, upRoute.2, "websocket")
+			if edge_proxy.IsWebSocketUpgradeRequest(head.request) {
+				if let .Some(upRoute) = hooks.resolveUpstream(head.request.path) {
+					let trace = hooks.tracer.StartRequestSpan(head.request, upRoute.2, "websocket")
 					let initialWs = rxBuf.AsSlice()[head.headerEndBytes..rxBuf.Len()]
-					match ProxyWebSocketOverTls(
+					match edge_proxy.ProxyWebSocketOverTls(
 						var tlsStream,
 						initialWs,
 						upRoute.1,
 						head.request,
-						engine.wsLimits,
+						hooks.wsLimits,
 						trace.outboundTraceparent,
 					) {
-						.Ok(wsStatus) => engine.tracer.FinishRequestSpan(trace, wsStatus, "BYPASS", upRoute.0, 0)
+						.Ok(wsStatus) => hooks.tracer.FinishRequestSpan(trace, wsStatus, "BYPASS", upRoute.0, 0)
 						.Err(e) => {
-							engine.metrics.blockedTotal.Inc()
+							hooks.metrics.blockedTotal.Inc()
 							let code = if e.kind == .BadRequest { 400 } else { 502 }
 							txBuf.Clear()
-							SerializeHttp1ResponseInto(txBuf, EdgeResponse.Text(code, e.message), false, false)
+							edge_core.SerializeHttp1ResponseInto(
+								txBuf,
+								edge_core.EdgeResponse.Text(code, e.message),
+								false,
+								false,
+							)
 							_ = tlsStream.WriteAll(txBuf)
-							engine.tracer.FinishRequestSpan(trace, code, "BYPASS", upRoute.0, 0)
+							hooks.tracer.FinishRequestSpan(trace, code, "BYPASS", upRoute.0, 0)
 						}
 					}
 					return
 				}
 			}
 			let wantsStream = head.hasContentLength && head.contentLength >= streamThreshold &&
-				!IsGrpcRequest(head.request)
+				!edge_proxy.IsGrpcRequest(head.request)
 			if wantsStream || (!head.isChunked && head.request.Header("x-edge-stream") == "1") {
-				if let .Some(upRoute) = engine.ResolveUpstreamRoute(head.request.path) {
-					let trace = engine.tracer.StartRequestSpan(head.request, upRoute.2, "https")
+				if let .Some(upRoute) = hooks.resolveUpstream(head.request.path) {
+					let trace = hooks.tracer.StartRequestSpan(head.request, upRoute.2, "https")
 					let initialBody = rxBuf.AsSlice()[head.headerEndBytes..rxBuf.Len()]
-					match StreamForwardTlsToUpstream(
+					match edge_proxy.StreamForwardTlsToUpstream(
 						var tlsStream,
 						initialBody,
 						upRoute.1,
@@ -180,13 +201,18 @@ fun HandleTls13Connection(engine: EdgeEngine, tcp0: net.TcpStream) {
 						maxBody,
 						trace.outboundTraceparent,
 					) {
-						.Ok(stCode) => engine.tracer.FinishRequestSpan(trace, stCode, "BYPASS", upRoute.0, 0)
+						.Ok(stCode) => hooks.tracer.FinishRequestSpan(trace, stCode, "BYPASS", upRoute.0, 0)
 						.Err(e) => {
 							let code = if e.kind == .PayloadTooLarge { 413 } else { 502 }
 							txBuf.Clear()
-							SerializeHttp1ResponseInto(txBuf, EdgeResponse.Text(code, e.message), false, false)
+							edge_core.SerializeHttp1ResponseInto(
+								txBuf,
+								edge_core.EdgeResponse.Text(code, e.message),
+								false,
+								false,
+							)
 							_ = tlsStream.WriteAll(txBuf)
-							engine.tracer.FinishRequestSpan(trace, code, "BYPASS", upRoute.0, 0)
+							hooks.tracer.FinishRequestSpan(trace, code, "BYPASS", upRoute.0, 0)
 						}
 					}
 					return
@@ -194,13 +220,13 @@ fun HandleTls13Connection(engine: EdgeEngine, tcp0: net.TcpStream) {
 			}
 		}
 
-		let parsedOpt = match ParseHttp1Request(rxBuf.AsSlice(), maxBody, clientIp) {
+		let parsedOpt = match edge_core.ParseHttp1Request(rxBuf.AsSlice(), maxBody, clientIp) {
 			.Ok(opt) => opt
 			.Err(e) => {
-				engine.metrics.blockedTotal.Inc()
+				hooks.metrics.blockedTotal.Inc()
 				let code = if e.kind == .PayloadTooLarge { 413 } else { 400 }
 				txBuf.Clear()
-				SerializeHttp1ResponseInto(txBuf, EdgeResponse.Text(code, e.message), false, false)
+				edge_core.SerializeHttp1ResponseInto(txBuf, edge_core.EdgeResponse.Text(code, e.message), false, false)
 				_ = tlsStream.WriteAll(txBuf)
 				return
 			}
@@ -219,13 +245,13 @@ fun HandleTls13Connection(engine: EdgeEngine, tcp0: net.TcpStream) {
 				let req = parsed.request
 				// Strip any untrusted client-spoofed TLS identity header before stamping verified mTLS CN.
 				_ = req.headers.Delete("x-tls-client-cn")
-				if peerClientCn.Len() > 0 && !ContainsCtlOrCrLf(peerClientCn.Bytes()) {
+				if peerClientCn.Len() > 0 && !edge_core.ContainsCtlOrCrLf(peerClientCn.Bytes()) {
 					req.headers.Set("x-tls-client-cn", peerClientCn)
 				}
-				let resp = engine.HandleRequestWithProto(req, "https")
-				let keepAlive = req.keepAlive && handled + 1 < MAX_KEEPALIVE_REQUESTS
+				let resp = hooks.handleRequest(req, "https")
+				let keepAlive = req.keepAlive && handled + 1 < edge_core.MAX_KEEPALIVE_REQUESTS
 				txBuf.Clear()
-				SerializeHttp1ResponseInto(txBuf, resp, keepAlive, req.method == "HEAD")
+				edge_core.SerializeHttp1ResponseInto(txBuf, resp, keepAlive, req.method == "HEAD")
 				match tlsStream.WriteAll(txBuf) {
 					.Ok(_) => {}
 					.Err(_) => return
@@ -237,11 +263,11 @@ fun HandleTls13Connection(engine: EdgeEngine, tcp0: net.TcpStream) {
 			}
 			.None => {
 				if rxBuf.Len() >= maxRxBytes {
-					engine.metrics.blockedTotal.Inc()
+					hooks.metrics.blockedTotal.Inc()
 					txBuf.Clear()
-					SerializeHttp1ResponseInto(
+					edge_core.SerializeHttp1ResponseInto(
 						txBuf,
-						EdgeResponse.Text(413, "request exceeds framing buffer limit"),
+						edge_core.EdgeResponse.Text(413, "request exceeds framing buffer limit"),
 						false,
 						false,
 					)
@@ -263,31 +289,31 @@ fun HandleTls13Connection(engine: EdgeEngine, tcp0: net.TcpStream) {
 }
 
 /// Production GM/T 0024-2014 dual-certificate TLCP 1.1 listener backed by pure-Lin `lin-community/tlcp`.
-pub struct EdgeTlcpServer {
-	engine: EdgeEngine
+pub struct TlcpListener {
+	hooks: TlsEngineHooks
 	listener: net.TcpListener
 	boundPort: U16
 	stopped: ^atomic.Bool
 }
 
-def EdgeTlcpServer {
-	/// Binds `listenAddr` for GM/T 0024 TLCP 1.1 termination. Fails closed if `engine.certs`
+def TlcpListener {
+	/// Binds `listenAddr` for GM/T 0024 TLCP 1.1 termination. Fails closed if `hooks.certs`
 	/// has no active validated dual-certificate `TlcpServerConfig`.
-	pub fun Bind(engine: EdgeEngine, listenAddr: String) -> EdgeTlcpServer ! EdgeError {
-		if engine.certs.ActiveTlcpConfig().IsNone() {
-			return .Err(EdgeError.New(.ConfigError, "cannot bind EdgeTlcpServer without an active TLCP dual-cert config"))
+	pub fun Bind(hooks: TlsEngineHooks, listenAddr: String) -> TlcpListener ! edge_core.EdgeError {
+		if hooks.certs.ActiveTlcpConfig().IsNone() {
+			return .Err(edge_core.EdgeError.New(.ConfigError, "cannot bind TlcpListener without an active TLCP dual-cert config"))
 		}
 		let addr = match net.SocketAddr.Parse(listenAddr) {
 			.Some(a) => a
-			.None => return .Err(EdgeError.New(.ConfigError, "invalid TLCP listenAddr: " + listenAddr))
+			.None => return .Err(edge_core.EdgeError.New(.ConfigError, "invalid TLCP listenAddr: " + listenAddr))
 		}
 		let ln = match net.TcpListener.Listen(addr) {
 			.Ok(l) => l
-			.Err(e) => return .Err(EdgeError.New(.Io, "TLCP listen failed: " + e.ToString()))
+			.Err(e) => return .Err(edge_core.EdgeError.New(.Io, "TLCP listen failed: " + e.ToString()))
 		}
 		let port = ln.Port()
-		.Ok(EdgeTlcpServer{
-			engine: engine
+		.Ok(TlcpListener{
+			hooks: hooks
 			listener: ln
 			boundPort: port
 			stopped: box atomic.Bool.New(false)
@@ -313,8 +339,8 @@ def EdgeTlcpServer {
 						c.Close()
 						break
 					}
-					let eng = self.engine
-					_ = spawn { HandleTlcpConnection(eng, tcp) }
+					let h = self.hooks
+					_ = spawn { HandleTlcpConnection(h, tcp) }
 				}
 				.Err(_) => {
 					if (*self.stopped).Load() {
@@ -333,8 +359,8 @@ def EdgeTlcpServer {
 	}
 }
 
-fun HandleTlcpConnection(engine: EdgeEngine, tcp0: net.TcpStream) {
-	let srvCfg = match engine.certs.ActiveTlcpConfig() {
+fun HandleTlcpConnection(hooks: TlsEngineHooks, tcp0: net.TcpStream) {
+	let srvCfg = match hooks.certs.ActiveTlcpConfig() {
 		.Some(c) => c
 		.None => {
 			var t = tcp0
@@ -349,7 +375,7 @@ fun HandleTlcpConnection(engine: EdgeEngine, tcp0: net.TcpStream) {
 	var tlcpStream = match tlcp.TlcpServer.Accept(tcp0, srvCfg) {
 		.Ok(s) => s
 		.Err(_) => {
-			engine.metrics.blockedTotal.Inc()
+			hooks.metrics.blockedTotal.Inc()
 			var t = tcp0
 			t.Close()
 			return
@@ -359,20 +385,20 @@ fun HandleTlcpConnection(engine: EdgeEngine, tcp0: net.TcpStream) {
 	tlcpStream.SetReadTimeout(time.Duration.FromMillis(10000))
 	tlcpStream.SetWriteTimeout(time.Duration.FromMillis(10000))
 
-	let maxBody = engine.configStore.Current().maxBodyBytes
-	let maxRxBytes = MAX_REQUEST_LINE_BYTES + MAX_HEADERS * 256 + maxBody * 2 + 8192
+	let maxBody = hooks.configStore.Current().maxBodyBytes
+	let maxRxBytes = edge_core.MAX_REQUEST_LINE_BYTES + edge_core.MAX_HEADERS * 256 + maxBody * 2 + 8192
 	let rxBuf = List[U8].WithCapacity(4096)
 	let txBuf = List[U8].WithCapacity(4096)
 	var handled: I64 = 0
 
-	for handled < MAX_KEEPALIVE_REQUESTS {
-		let parsedOpt = match ParseHttp1Request(rxBuf.AsSlice(), maxBody, clientIp) {
+	for handled < edge_core.MAX_KEEPALIVE_REQUESTS {
+		let parsedOpt = match edge_core.ParseHttp1Request(rxBuf.AsSlice(), maxBody, clientIp) {
 			.Ok(opt) => opt
 			.Err(e) => {
-				engine.metrics.blockedTotal.Inc()
+				hooks.metrics.blockedTotal.Inc()
 				let code = if e.kind == .PayloadTooLarge { 413 } else { 400 }
 				txBuf.Clear()
-				SerializeHttp1ResponseInto(txBuf, EdgeResponse.Text(code, e.message), false, false)
+				edge_core.SerializeHttp1ResponseInto(txBuf, edge_core.EdgeResponse.Text(code, e.message), false, false)
 				_ = tlcpStream.WriteAll(txBuf.AsSlice())
 				return
 			}
@@ -388,10 +414,10 @@ fun HandleTlcpConnection(engine: EdgeEngine, tcp0: net.TcpStream) {
 					rxBuf.Clear()
 					rxBuf.AppendSlice(next.AsSlice())
 				}
-				let resp = engine.HandleRequestWithProto(parsed.request, "tlcp")
-				let keepAlive = parsed.request.keepAlive && handled + 1 < MAX_KEEPALIVE_REQUESTS
+				let resp = hooks.handleRequest(parsed.request, "tlcp")
+				let keepAlive = parsed.request.keepAlive && handled + 1 < edge_core.MAX_KEEPALIVE_REQUESTS
 				txBuf.Clear()
-				SerializeHttp1ResponseInto(txBuf, resp, keepAlive, parsed.request.method == "HEAD")
+				edge_core.SerializeHttp1ResponseInto(txBuf, resp, keepAlive, parsed.request.method == "HEAD")
 				match tlcpStream.WriteAll(txBuf.AsSlice()) {
 					.Ok(_) => {}
 					.Err(_) => return
@@ -403,11 +429,11 @@ fun HandleTlcpConnection(engine: EdgeEngine, tcp0: net.TcpStream) {
 			}
 			.None => {
 				if rxBuf.Len() >= maxRxBytes {
-					engine.metrics.blockedTotal.Inc()
+					hooks.metrics.blockedTotal.Inc()
 					txBuf.Clear()
-					SerializeHttp1ResponseInto(
+					edge_core.SerializeHttp1ResponseInto(
 						txBuf,
-						EdgeResponse.Text(413, "request exceeds framing buffer limit"),
+						edge_core.EdgeResponse.Text(413, "request exceeds framing buffer limit"),
 						false,
 						false,
 					)

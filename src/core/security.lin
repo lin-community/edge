@@ -23,7 +23,7 @@ pub struct ParsedHttp1 {
 }
 
 @NoGC
-fun IsHttpTokenByte(b: U8) -> Bool {
+internal fun IsHttpTokenByte(b: U8) -> Bool {
 	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
 		b == b'-' || b == b'_' || b == b'.' || b == b'!' || b == b'#' || b == b'$' || b == b'%' ||
 		b == b'&' || b == b'\'' || b == b'*' || b == b'+' || b == b'^' || b == b'`' || b == b'|' ||
@@ -31,7 +31,7 @@ fun IsHttpTokenByte(b: U8) -> Bool {
 }
 
 @NoGC
-fun ContainsCtlOrCrLf(s: Slice[U8]) -> Bool {
+internal fun ContainsCtlOrCrLf(s: Slice[U8]) -> Bool {
 	let n = s.Len()
 	var i: I64 = 0
 	for i < n {
@@ -44,7 +44,7 @@ fun ContainsCtlOrCrLf(s: Slice[U8]) -> Bool {
 	false
 }
 
-fun FindCrlfFrom(raw: Slice[U8], start: I64) -> I64 {
+internal fun FindCrlfFrom(raw: Slice[U8], start: I64) -> I64 {
 	let n = raw.Len()
 	if start < 0 || n - start < 2 {
 		return -1
@@ -53,7 +53,7 @@ fun FindCrlfFrom(raw: Slice[U8], start: I64) -> I64 {
 	if rel < 0 { -1 } else { start + rel }
 }
 
-fun ParseStrictDecimalI64(s: String) -> ?I64 {
+internal fun ParseStrictDecimalI64(s: String) -> ?I64 {
 	let n = s.Len()
 	if n == 0 || n > 15 {
 		return .None
@@ -71,7 +71,7 @@ fun ParseStrictDecimalI64(s: String) -> ?I64 {
 	.Some(acc)
 }
 
-fun ParseHexI64(s: String) -> ?I64 {
+internal fun ParseHexI64(s: String) -> ?I64 {
 	let n = s.Len()
 	if n == 0 || n > 12 {
 		return .None
@@ -95,7 +95,7 @@ fun ParseHexI64(s: String) -> ?I64 {
 	.Some(acc)
 }
 
-fun MatchKnownLowerHeader(s: Slice[U8]) -> ?String {
+internal fun MatchKnownLowerHeader(s: Slice[U8]) -> ?String {
 	let n = s.Len()
 	if n == 4 {
 		let b0 = s[0] | 0x20u8
@@ -209,7 +209,7 @@ fun MatchKnownLowerHeader(s: Slice[U8]) -> ?String {
 	.None
 }
 
-fun MatchKnownMethod(s: Slice[U8]) -> ?String {
+internal fun MatchKnownMethod(s: Slice[U8]) -> ?String {
 	let n = s.Len()
 	if n == 3 && s[0] == b'G' && s[1] == b'E' && s[2] == b'T' {
 		return .Some("GET")
@@ -228,7 +228,7 @@ fun MatchKnownMethod(s: Slice[U8]) -> ?String {
 	.None
 }
 
-fun MatchKnownVersion(s: Slice[U8]) -> ?String {
+internal fun MatchKnownVersion(s: Slice[U8]) -> ?String {
 	if s.Len() == 8 && s[0] == b'H' && s[1] == b'T' && s[2] == b'T' && s[3] == b'P' &&
 			s[4] == b'/' && s[5] == b'1' && s[6] == b'.' {
 		if s[7] == b'1' {
