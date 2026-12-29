@@ -51,6 +51,8 @@ def EdgeEngine {
 				cfg.breakerFailureThreshold,
 				cfg.breakerOpenDurationMs,
 			)
+			pool.SetUpstreamTimeoutMs(cfg.upstreamTimeoutMs)
+			pool.SetTrustedProxies(cfg.trustedProxies)
 			pools.Set(pc.name, pool)
 			i += 1
 		}
@@ -399,7 +401,7 @@ def EdgeEngine {
 					out.headers.Set("X-Cache", "BYPASS")
 					.(out, res.1)
 				}
-				.Err(_) => .(edge_core.EdgeResponse.Text(502, "bad gateway"), 1)
+				.Err(e) => .(UpstreamErrorToResponse(e), 1)
 			}
 		}
 
@@ -420,7 +422,7 @@ def EdgeEngine {
 					out.headers.Set("X-Cache", "MISS")
 					.(out, res.1)
 				}
-				.Err(_) => .(edge_core.EdgeResponse.Text(502, "bad gateway"), 1)
+				.Err(e) => .(UpstreamErrorToResponse(e), 1)
 			}
 		}
 
@@ -444,14 +446,24 @@ def EdgeEngine {
 					out.headers.Set("X-Cache", "MISS")
 					out
 				}
-				.Err(_) => {
+				.Err(e) => {
 					*retriesBox = 1
-					edge_core.EdgeResponse.Text(502, "bad gateway")
+					UpstreamErrorToResponse(e)
 				}
 			}
 		}
 		.(originResp, *retriesBox)
 	}
+}
+
+fun UpstreamErrorToResponse(e: edge_core.EdgeError) -> edge_core.EdgeResponse {
+	if e.kind == .BudgetExceeded || e.message.ToAsciiLower().Contains("timeout") {
+		return edge_core.EdgeResponse.Text(504, "gateway timeout")
+	}
+	if e.kind == .PayloadTooLarge {
+		return edge_core.EdgeResponse.Text(502, "upstream payload too large")
+	}
+	edge_core.EdgeResponse.Text(502, "bad gateway")
 }
 
 @When(BuildTarget.HAS_FS)
@@ -532,6 +544,7 @@ pub struct EdgeServer {
 	listener: net.TcpListener
 	boundPort: U16
 	stopped: ^atomic.Bool
+	inFlight: ^atomic.I64
 }
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
@@ -552,11 +565,17 @@ def EdgeServer {
 			listener: ln
 			boundPort: port
 			stopped: box atomic.Bool.New(false)
+			inFlight: box atomic.I64.New(0)
 		})
 	}
 
 	pub fun Port(self) -> U16 {
 		self.boundPort
+	}
+
+	/// Returns the number of currently active in-flight connections/requests.
+	pub fun ActiveRequests(self) -> I64 {
+		(*self.inFlight).Load()
 	}
 
 	/// Starts the background accept loop (returns immediately; stop via `Shutdown()`).
@@ -577,7 +596,15 @@ def EdgeServer {
 						break
 					}
 					let eng = self.engine
-					_ = spawn { HandleTcpConnection(eng, stream) }
+					let flt = self.inFlight
+					let stopFlag = self.stopped
+					_ = (*flt).FetchAdd(1)
+					_ = spawn {
+						defer {
+							_ = (*flt).FetchSub(1)
+						}
+						HandleTcpConnectionWithStop(eng, stream, stopFlag)
+					}
 				}
 				.Err(_) => {
 					if (*self.stopped).Load() {
@@ -595,10 +622,23 @@ def EdgeServer {
 		var ln = self.listener
 		ln.Close()
 	}
+
+	/// Stops accepting new connections and waits up to `timeoutMs` for all in-flight requests to drain.
+	/// Returns `true` when all in-flight requests drained cleanly before `timeoutMs`.
+	pub fun ShutdownAndDrain(self, timeoutMs: I64) -> Bool {
+		self.Shutdown()
+		let limit = if timeoutMs > 0 { timeoutMs } else { 5000 }
+		var waited: I64 = 0
+		for (*self.inFlight).Load() > 0 && waited < limit {
+			time.SleepMillis(10)
+			waited += 10
+		}
+		(*self.inFlight).Load() == 0
+	}
 }
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-fun HandleTcpConnection(engine: EdgeEngine, stream0: net.TcpStream) {
+fun HandleTcpConnectionWithStop(engine: EdgeEngine, stream0: net.TcpStream, stopped: ^atomic.Bool) {
 	var stream = stream0
 	defer stream.Close()
 	stream.SetReadTimeout(time.Duration.FromMillis(10000))
@@ -745,14 +785,15 @@ fun HandleTcpConnection(engine: EdgeEngine, stream0: net.TcpStream) {
 				}
 				_ = parsed.request.headers.Delete("x-tls-client-cn")
 				let resp = engine.HandleRequest(parsed.request)
-				let keepAlive = parsed.request.keepAlive && handled + 1 < edge_core.MAX_KEEPALIVE_REQUESTS
+				let keepAlive = parsed.request.keepAlive && !(*stopped).Load() &&
+					handled + 1 < edge_core.MAX_KEEPALIVE_REQUESTS
 				txBuf.Clear()
 				edge_core.SerializeHttp1ResponseInto(txBuf, resp, keepAlive, parsed.request.method == "HEAD")
 				if !edge_proxy.WriteAllTcp(var stream, txBuf.AsSlice()) {
 					return
 				}
 				handled += 1
-				if !keepAlive {
+				if !keepAlive || (*stopped).Load() {
 					return
 				}
 			}
@@ -823,6 +864,14 @@ def EdgeTlsServer {
 
 	pub fun Shutdown(self) {
 		self.inner.Shutdown()
+	}
+
+	pub fun ActiveRequests(self) -> I64 {
+		self.inner.ActiveRequests()
+	}
+
+	pub fun ShutdownAndDrain(self, timeoutMs: I64) -> Bool {
+		self.inner.ShutdownAndDrain(timeoutMs)
 	}
 }
 

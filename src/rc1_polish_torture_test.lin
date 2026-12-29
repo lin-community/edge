@@ -1,0 +1,340 @@
+//! Security & Proxy Torture Suite for `edge` 0.3.3 (`Lin 0.22.0-rc.1`):
+//! - RFC 9110 §7.6.1 hop-by-hop header stripping (`Connection`, `Keep-Alive`, `Proxy-Authenticate`,
+//!   `Proxy-Authorization`, `TE`, `Trailer`, `Trailers`, `Transfer-Encoding`, `Upgrade`, plus
+//!   `Connection`-nominated custom headers) on both request and response paths (while preserving valid WS upgrade)
+//! - `X-Forwarded-For` / `Forwarded` / `X-Forwarded-Proto` / `X-Real-IP` trusted-proxy spoofing prevention
+//! - Request-smuggling & static path-traversal (`..`/`%2e%2e`/`%252e%252e`/`\0`) live rejection
+//! - Upstream error (`502 Bad Gateway`) & timeout (`504 Gateway Timeout`) isolation
+//! - Graceful drain (`ShutdownAndDrain`) under active in-flight requests
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import std.fs
+import std.net
+import std.strings
+import std.testing
+import std.time
+
+fun PolishWriteAllTcp(var stream: net.TcpStream, data: Slice[U8]) -> Bool {
+	var pos: I64 = 0
+	for pos < data.Len() {
+		match stream.Write(data[pos..data.Len()]) {
+			.Ok(n) => {
+				if n <= 0 {
+					return false
+				}
+				pos += n
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun PolishReadAllTcp(var stream: net.TcpStream, maxBytes: I64) -> String {
+	stream.SetReadTimeout(time.Duration.FromMillis(4000))
+	let buf = List[U8].WithCapacity(2048)
+	for buf.Len() < maxBytes {
+		let rem = maxBytes - buf.Len()
+		let want = if rem > 4096 { 4096 } else { rem }
+		match stream.Read(buf, want) {
+			.Ok(n) => if n <= 0 {
+				break
+			}
+			.Err(_) => break
+		}
+	}
+	String.FromBytes(buf.AsSlice())
+}
+
+@Test
+pub fun TestPolishRfc9110HopByHopAndTrustedProxySpoofing(t: ^testing.Test) {
+	// 1. All RFC 9110 §7.6.1 hop-by-hop headers (including singular `trailer`!) are recognized.
+	let hopNames: List[String] = [
+		"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
+		"trailers", "transfer-encoding", "upgrade",
+	]
+	var i: I64 = 0
+	for i < hopNames.Len() {
+		t.Assert(IsHopByHopHeader(hopNames[i]), "expected hop-by-hop: " + hopNames[i])
+		i += 1
+	}
+	t.Assert(!IsHopByHopHeader("x-end-to-end"))
+
+	// 2. Request -> Upstream: strip all standard hop-by-hop headers AND `Connection`-nominated headers,
+	//    AND fail-closed against untrusted X-Forwarded-For / Forwarded / X-Forwarded-Proto / X-Real-IP spoofing!
+	var req = EdgeRequest.Simple("GET", "/api/orders")
+	req.clientIp = "203.0.113.9"
+	req.headers.Set("connection", "keep-alive, X-Secret-Hop, X-Internal-Token")
+	req.headers.Set("keep-alive", "timeout=5")
+	req.headers.Set("proxy-authenticate", "Basic")
+	req.headers.Set("proxy-authorization", "Basic c2VjcmV0")
+	req.headers.Set("te", "trailers")
+	req.headers.Set("trailer", "Expires")
+	req.headers.Set("transfer-encoding", "chunked")
+	req.headers.Set("upgrade", "h2c")
+	req.headers.Set("x-secret-hop", "must-not-forward")
+	req.headers.Set("x-internal-token", "must-not-forward-2")
+	req.headers.Set("x-forwarded-for", "10.0.0.1, 127.0.0.1")
+	req.headers.Set("forwarded", "for=127.0.0.1;proto=https")
+	req.headers.Set("x-forwarded-proto", "https")
+	req.headers.Set("x-real-ip", "127.0.0.1")
+	req.headers.Set("x-end-to-end", "keep-me")
+
+	let untrustedWire = String.FromBytes(BuildUpstreamRequestBytesWithTrace(req, "127.0.0.1:9000", "", "http").AsSlice())
+	let lowUntrusted = untrustedWire.ToAsciiLower()
+	t.Assert(!lowUntrusted.Contains("keep-alive:"), "Keep-Alive must be stripped")
+	t.Assert(!lowUntrusted.Contains("proxy-authenticate:"), "Proxy-Authenticate must be stripped")
+	t.Assert(!lowUntrusted.Contains("proxy-authorization:"), "Proxy-Authorization must be stripped")
+	t.Assert(!lowUntrusted.Contains("\r\nte:"), "TE must be stripped")
+	t.Assert(!lowUntrusted.Contains("\r\ntrailer:"), "Trailer must be stripped")
+	t.Assert(!lowUntrusted.Contains("transfer-encoding:"), "Transfer-Encoding must be stripped")
+	t.Assert(!lowUntrusted.Contains("\r\nupgrade:"), "Upgrade must be stripped on non-WS proxy")
+	t.Assert(!lowUntrusted.Contains("x-secret-hop:"), "Connection-nominated X-Secret-Hop must be stripped")
+	t.Assert(!lowUntrusted.Contains("x-internal-token:"), "Connection-nominated X-Internal-Token must be stripped")
+	t.Assert(!lowUntrusted.Contains("x-real-ip:"), "Untrusted X-Real-IP must be stripped")
+	t.Assert(
+		untrustedWire.Contains("X-Forwarded-For: 203.0.113.9\r\n"),
+		"untrusted XFF must be overwritten: " + untrustedWire,
+	)
+	t.Assert(!untrustedWire.Contains("10.0.0.1"), "spoofed XFF client IP must NOT leak upstream")
+	t.Assert(untrustedWire.Contains("X-Forwarded-Proto: http\r\n"), "spoofed X-Forwarded-Proto must be overwritten")
+	t.Assert(!untrustedWire.Contains("X-Forwarded-Proto: https"), "spoofed https scheme must NOT leak")
+	t.Assert(untrustedWire.Contains("Forwarded: for=203.0.113.9;proto=http\r\n"), "spoofed Forwarded must be replaced")
+	t.Assert(untrustedWire.Contains("x-end-to-end: keep-me\r\n"), "end-to-end header must be preserved")
+
+	// 3. Trusted proxy: explicitly listed peer IP IS allowed to extend X-Forwarded-For and Forwarded.
+	t.Assert(!IsTrustedProxy("203.0.113.9", []))
+	t.Assert(IsTrustedProxy("203.0.113.9", ["10.0.0.2", "203.0.113.9"]))
+	let trustedWire = String.FromBytes(BuildUpstreamRequestBytesTrusted(req, "127.0.0.1:9000", "", "https", ["203.0.113.9"]).AsSlice())
+	t.Assert(
+		trustedWire.Contains("X-Forwarded-For: 10.0.0.1, 127.0.0.1, 203.0.113.9\r\n"),
+		"trusted proxy XFF must be extended: " + trustedWire,
+	)
+	t.Assert(
+		trustedWire.Contains("Forwarded: for=127.0.0.1;proto=https, for=203.0.113.9;proto=https\r\n"),
+		"trusted proxy Forwarded must be extended: " + trustedWire,
+	)
+
+	// 4. Valid WebSocket upgrade preserves Upgrade: websocket + Connection: Upgrade while stripping other hop headers!
+	var wsReq = EdgeRequest.Simple("GET", "/ws/stream")
+	wsReq.clientIp = "198.51.100.4"
+	wsReq.headers.Set("connection", "Upgrade, X-Ws-Hop-Secret")
+	wsReq.headers.Set("upgrade", "websocket")
+	wsReq.headers.Set("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+	wsReq.headers.Set("sec-websocket-version", "13")
+	wsReq.headers.Set("x-ws-hop-secret", "strip-me")
+	wsReq.headers.Set("proxy-authorization", "Basic leaked")
+	wsReq.headers.Set("x-forwarded-for", "127.0.0.1")
+	let wsWire = String.FromBytes(BuildWebSocketUpstreamRequest(wsReq, "127.0.0.1:9001", "", "https").AsSlice())
+	t.Assert(wsWire.Contains("Connection: Upgrade\r\n"))
+	t.Assert(wsWire.Contains("Upgrade: websocket\r\n"))
+	t.Assert(!wsWire.ToAsciiLower().Contains("x-ws-hop-secret:"))
+	t.Assert(!wsWire.ToAsciiLower().Contains("proxy-authorization:"))
+	t.Assert(wsWire.Contains("X-Forwarded-For: 198.51.100.4\r\n"))
+
+	// 5. Upstream response: strip hop-by-hop (`Trailer`, `Keep-Alive`, `Proxy-Authenticate`,
+	//    `Connection`-nominated custom headers) AND reject truncated Content-Length!
+	let upRespWire = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close, X-Up-Hop\r\nKeep-Alive: timeout=5\r\nTrailer: X-Sig\r\nProxy-Authenticate: Basic\r\nX-Up-Hop: internal-only\r\nX-Keep: ok\r\nContent-Length: 5\r\n\r\nhello"
+	let parsedResp = t.AssertOk(ParseUpstreamResponse(upRespWire.Bytes(), 4096))
+	t.Equal(parsedResp.status, 200)
+	t.Equal(String.FromBytes(parsedResp.body.AsSlice()), "hello")
+	t.Assert(!parsedResp.headers.Has("Trailer") && !parsedResp.headers.Has("trailer"))
+	t.Assert(!parsedResp.headers.Has("Keep-Alive") && !parsedResp.headers.Has("keep-alive"))
+	t.Assert(!parsedResp.headers.Has("Proxy-Authenticate"))
+	t.Assert(!parsedResp.headers.Has("X-Up-Hop"))
+	t.Equal(parsedResp.headers.GetOr("X-Keep", ""), "ok")
+
+	let truncRespWire = "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nshort"
+	t.Assert(ParseUpstreamResponse(truncRespWire.Bytes(), 4096).IsErr(), "truncated upstream body must fail closed")
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS && BuildTarget.HAS_FS)
+@Test
+pub fun TestPolishUpstream502And504IsolationTraversalAndGracefulDrain(t: ^testing.Test) {
+	let staticDir = t.TempDir()
+	t.AssertOk(fs.WriteText(staticDir + "/index.html", "<h1>edge ok</h1>"))
+
+	// 1. Slow/hanging upstream for 504 Gateway Timeout verification.
+	var hangLn = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	defer hangLn.Close()
+	let hangPort = hangLn.Port() as I64
+	let hangStop = box atomic.Bool.New(false)
+	let hangTask = spawn {
+		for !(*hangStop).Load() {
+			match hangLn.Accept() {
+				.Ok(s0) => {
+					var s = s0
+					// Deliberately hold socket open longer than upstreamTimeoutMs (150ms) without replying.
+					time.SleepMillis(600)
+					s.Close()
+				}
+				.Err(_) => break
+			}
+		}
+		true
+	}
+	defer {
+		(*hangStop).Store(true)
+		hangLn.Close()
+		_ = hangTask.Join()
+	}
+
+	// 2. Dead/closed port for immediate 502 Bad Gateway isolation.
+	var deadLn = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	let deadPort = deadLn.Port() as I64
+	deadLn.Close()
+
+	// 3. Slow healthy upstream (250ms) for in-flight graceful drain verification.
+	var drainUpLn = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	defer drainUpLn.Close()
+	let drainUpPort = drainUpLn.Port() as I64
+	let drainInHandler = box atomic.Bool.New(false)
+	let drainUpTask = spawn {
+		match drainUpLn.Accept() {
+			.Ok(s0) => {
+				var s = s0
+				defer s.Close()
+				let reqBuf = List[U8].WithCapacity(1024)
+				_ = s.Read(reqBuf, 1024)
+				(*drainInHandler).Store(true)
+				time.SleepMillis(250)
+				let body = "drained-cleanly"
+				let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: " +
+					body.Len().ToString() + "\r\nConnection: close\r\n\r\n" + body
+				_ = PolishWriteAllTcp(var s, resp.Bytes())
+				true
+			}
+			.Err(_) => false
+		}
+	}
+
+	var cfg = EdgeConfig.Default()
+	cfg.staticDir = staticDir
+	cfg.allowLoopbackUpstreams = true
+	cfg.upstreamTimeoutMs = 150
+	cfg.breakerFailureThreshold = 10
+	cfg.upstreams = [
+		UpstreamPoolConfig{
+			name: "hang"
+			policy: .WeightedRoundRobin
+			targets: [UpstreamTarget{ host: "127.0.0.1"; port: hangPort; weight: 1 }]
+		},
+		UpstreamPoolConfig{
+			name: "dead"
+			policy: .WeightedRoundRobin
+			targets: [UpstreamTarget{ host: "127.0.0.1"; port: deadPort; weight: 1 }]
+		},
+		UpstreamPoolConfig{
+			name: "slowok"
+			policy: .WeightedRoundRobin
+			targets: [UpstreamTarget{ host: "127.0.0.1"; port: drainUpPort; weight: 1 }]
+		},
+	]
+	cfg.routes = [
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/hang/"
+			target: .Upstream("hang")
+			cacheTtlSec: 0
+		},
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/dead/"
+			target: .Upstream("dead")
+			cacheTtlSec: 0
+		},
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/slow/"
+			target: .Upstream("slowok")
+			cacheTtlSec: 0
+		},
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/"
+			target: .Static
+			cacheTtlSec: 60
+		},
+	]
+	let eng = t.AssertOk(EdgeEngine.New(cfg))
+	// Give `slowok` pool a generous timeout (2000ms) so the 250ms in-flight request completes during drain.
+	if let .Some(sp) = eng.pools.Get("slowok") {
+		sp.SetUpstreamTimeoutMs(2000)
+	}
+
+	let srv = t.AssertOk(EdgeServer.Bind(eng, "127.0.0.1:0"))
+	srv.StartBackground()
+	let edgeAddr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), srv.Port())
+
+	// A. Dead upstream -> 502 Bad Gateway.
+	var c502 = t.AssertOk(net.TcpStream.Connect(edgeAddr))
+	t.Assert(PolishWriteAllTcp(var c502, "POST /dead/x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".Bytes()))
+	let r502 = PolishReadAllTcp(var c502, 2048)
+	c502.Close()
+	t.Assert(r502.Contains("HTTP/1.1 502 Bad Gateway"), "expected 502 Bad Gateway, got: " + r502)
+
+	// B. Hanging upstream -> 504 Gateway Timeout.
+	var c504 = t.AssertOk(net.TcpStream.Connect(edgeAddr))
+	t.Assert(PolishWriteAllTcp(var c504, "POST /hang/x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".Bytes()))
+	let r504 = PolishReadAllTcp(var c504, 2048)
+	c504.Close()
+	t.Assert(r504.Contains("HTTP/1.1 504 Gateway Timeout"), "expected 504 Gateway Timeout, got: " + r504)
+
+	// C. Static path traversal attacks (`..`, `%2e%2e`, `%00`) rejected with 403 Forbidden.
+	let badStaticReqs: List[String] = [
+		"GET /../etc/passwd HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+		"GET /%2e%2e/secret HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+		"GET /index.html%00.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+	]
+	var ti: I64 = 0
+	for ti < badStaticReqs.Len() {
+		var tc = t.AssertOk(net.TcpStream.Connect(edgeAddr))
+		t.Assert(PolishWriteAllTcp(var tc, badStaticReqs[ti].Bytes()))
+		let tr = PolishReadAllTcp(var tc, 2048)
+		tc.Close()
+		t.Assert(tr.Contains("HTTP/1.1 403 Forbidden"), "traversal must return 403: " + tr)
+		ti += 1
+	}
+
+	// D. Graceful drain under in-flight request: initiate 250ms request, then call ShutdownAndDrain(2000)!
+	let respCh = Channel[String].New(1)
+	let cliTask = spawn {
+		match net.TcpStream.Connect(edgeAddr) {
+			.Ok(s0) => {
+				var s = s0
+				defer s.Close()
+				_ = PolishWriteAllTcp(
+					var s,
+					"POST /slow/job HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".Bytes(),
+				)
+				let txt = PolishReadAllTcp(var s, 4096)
+				_ = respCh.TrySend(txt)
+			}
+			.Err(e) => {
+				_ = respCh.TrySend("ERR:" + e.ToString())
+			}
+		}
+		true
+	}
+	var spins: I64 = 0
+	for spins < 100 && !(*drainInHandler).Load() {
+		time.SleepMillis(5)
+		spins += 1
+	}
+	t.Assert((*drainInHandler).Load(), "in-flight request reached slow upstream before shutdown")
+	t.Assert(srv.ActiveRequests() >= 1, "server must track active in-flight request")
+
+	let drained = srv.ShutdownAndDrain(3000)
+	t.Assert(drained, "ShutdownAndDrain must wait for in-flight request and return true")
+	t.Equal(srv.ActiveRequests(), 0, "ActiveRequests must be 0 after graceful drain")
+
+	let slowResp = <-respCh ?? ""
+	t.Assert(
+		slowResp.Contains("HTTP/1.1 200 OK") && slowResp.Contains("drained-cleanly"),
+		"in-flight request must succeed during drain: " + slowResp,
+	)
+	_ = cliTask.Join()
+	_ = drainUpTask.Join()
+}

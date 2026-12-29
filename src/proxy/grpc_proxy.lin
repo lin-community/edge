@@ -106,19 +106,21 @@ pub fun BuildGrpcUpstreamRequestBytes(
 	sb.Append("Connection: close\r\n")
 	sb.Append("TE: trailers\r\n")
 
-	var xff = req.clientIp
+	let connHop = edge_routing.CollectConnectionHopHeaders(req.Header("connection"))
+	let proto = if forwardedProto.Len() > 0 {
+		forwardedProto
+	} else {
+		"http"
+	}
+	let xff = req.clientIp
 	for k in req.headers.Keys() {
 		if k == "host" || k == "content-length" || edge_routing.IsHopByHopHeader(k) ||
+				connHop.Has(k) || k == "x-forwarded-for" || k == "forwarded" ||
+				k == "x-forwarded-proto" || k == "x-real-ip" ||
 				(traceparent.Len() > 0 && k == "traceparent") {
 			continue
 		}
 		let v = req.headers.GetOr(k, "")
-		if k == "x-forwarded-for" {
-			if v.Len() > 0 {
-				xff = v + ", " + req.clientIp
-			}
-			continue
-		}
 		sb.Append(k)
 		sb.Append(": ")
 		sb.Append(v)
@@ -128,11 +130,6 @@ pub fun BuildGrpcUpstreamRequestBytes(
 		sb.Append("traceparent: ")
 		sb.Append(traceparent)
 		sb.Append("\r\n")
-	}
-	let proto = if forwardedProto.Len() > 0 {
-		forwardedProto
-	} else {
-		"http"
 	}
 	sb.Append("X-Forwarded-For: ")
 	sb.Append(xff)
@@ -261,6 +258,7 @@ pub fun ParseGrpcUpstreamResponse(
 	}
 
 	let headers: Map[String, String] = [:]
+	let connHop: Map[String, Bool] = [:]
 	var isChunked = false
 	var seenTe = false
 	var seenCl = false
@@ -278,7 +276,12 @@ pub fun ParseGrpcUpstreamResponse(
 			let name = line.Slice(0, col).Trim()
 			let lower = name.ToAsciiLower()
 			let val = line.Slice(col + 1, line.Len()).Trim()
-			if lower == "transfer-encoding" {
+			if lower == "connection" {
+				let extra = edge_routing.CollectConnectionHopHeaders(val)
+				for ek in extra.Keys() {
+					connHop.Set(ek, true)
+				}
+			} else if lower == "transfer-encoding" {
 				if seenCl {
 					return .Err(edge_core.EdgeError.New(.UpstreamError, "ambiguous gRPC CL+TE upstream response"))
 				}
@@ -298,6 +301,9 @@ pub fun ParseGrpcUpstreamResponse(
 			}
 		}
 		pos = nextEnd + 2
+	}
+	for chKey in connHop.Keys() {
+		_ = headers.Delete(chKey)
 	}
 
 	let bodySlice = raw[hdrEnd + 4..raw.Len()]

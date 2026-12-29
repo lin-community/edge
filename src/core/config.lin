@@ -52,6 +52,11 @@ pub struct EdgeConfig {
 	pub listenAddr: String = "127.0.0.1:8080"
 	pub staticDir: String = ""
 	pub allowLoopbackUpstreams: Bool = false
+	/// Explicitly trusted reverse-proxy peer IPs allowed to supply `X-Forwarded-For` / `Forwarded`.
+	/// Empty by default (fail-closed): untrusted clients cannot spoof client IP or scheme headers.
+	pub trustedProxies: List[String] = []
+	/// Upstream TCP read/write timeout in milliseconds (`504 Gateway Timeout` on expiry).
+	pub upstreamTimeoutMs: I64 = 5000
 	pub maxBodyBytes: I64 = DEFAULT_MAX_BODY_BYTES
 	pub compressMinBytes: I64 = 256
 	pub cacheMaxBytes: I64 = 16_777_216
@@ -94,6 +99,9 @@ def EdgeConfig {
 	pub fun Validate(self) -> Unit ! EdgeError {
 		if self.maxBodyBytes <= 0 || self.maxBodyBytes > 67_108_864 {
 			return .Err(EdgeError.New(.ConfigError, "maxBodyBytes out of range"))
+		}
+		if self.upstreamTimeoutMs < 50 || self.upstreamTimeoutMs > 300_000 {
+			return .Err(EdgeError.New(.ConfigError, "upstreamTimeoutMs must be in 50..300000"))
 		}
 		if self.compressMinBytes < 0 {
 			return .Err(EdgeError.New(.ConfigError, "compressMinBytes must be >= 0"))
@@ -151,6 +159,21 @@ pub fun ParseEdgeConfigToml(src: String) -> EdgeConfig ! EdgeError {
 	cfg.memoryLimit = doc.GetStringOr("runtime.memory_limit", doc.GetStringOr("server.memory_limit", cfg.memoryLimit))
 	if let .Some(b) = doc.GetPath("security.allow_loopback_upstreams") {
 		cfg.allowLoopbackUpstreams = b.AsBoolOr(false)
+	}
+	if let .Some(tpVal) = doc.GetPath("security.trusted_proxies") {
+		if let .Some(tpArr) = tpVal.AsArray() {
+			var tpi: I64 = 0
+			for tpi < tpArr.Len() {
+				let s = tpArr[tpi].AsStringOr("").Trim()
+				if s.Len() > 0 {
+					cfg.trustedProxies.Push(s)
+				}
+				tpi += 1
+			}
+		}
+	}
+	if let .Some(v) = doc.GetPath("resilience.upstream_timeout_ms") {
+		cfg.upstreamTimeoutMs = v.AsIntOr(cfg.upstreamTimeoutMs)
 	}
 	if let .Some(v) = doc.GetPath("security.max_body_bytes") {
 		cfg.maxBodyBytes = v.AsIntOr(cfg.maxBodyBytes)

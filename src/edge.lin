@@ -72,13 +72,16 @@ pub import edge.cache {
 // --- routing ---
 pub import edge.routing {
 	BuildUpstreamRequestBytes
+	BuildUpstreamRequestBytesTrusted
 	BuildUpstreamRequestBytesWithTrace
+	CollectConnectionHopHeaders
 	DynamicUpstreamSyncer
 	FnContext
 	FnRuntime
 	FnStats
 	IsHopByHopHeader
 	IsIdempotentMethod
+	IsTrustedProxy
 	MapEtcdPairsToTargets
 	MapNacosInstancesToTargets
 	ParseEtcdEndpointValue

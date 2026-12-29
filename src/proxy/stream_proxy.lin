@@ -236,6 +236,7 @@ fun BuildStreamingUpstreamHead(
 	upstreamHostPort: String,
 	traceparent: String,
 	forwardedProto: String,
+	trustedProxies: List[String],
 ) -> List[U8] {
 	let req = head.request
 	let sb = StringBuilder.WithCapacity(320)
@@ -247,16 +248,35 @@ fun BuildStreamingUpstreamHead(
 	sb.Append(upstreamHostPort)
 	sb.Append("\r\n")
 	sb.Append("Connection: close\r\n")
+	let connHop = edge_routing.CollectConnectionHopHeaders(req.Header("connection"))
+	let trusted = edge_routing.IsTrustedProxy(req.clientIp, trustedProxies)
+	let proto = if forwardedProto.Len() > 0 {
+		forwardedProto
+	} else {
+		"http"
+	}
 	var xff = req.clientIp
+	var fwd = if req.clientIp.Contains(":") {
+		"for=\"[" + req.clientIp + "]\";proto=" + proto
+	} else {
+		"for=" + req.clientIp + ";proto=" + proto
+	}
 	for k in req.headers.Keys() {
-		if k == "host" || edge_routing.IsHopByHopHeader(k) || k == "content-length" ||
+		if k == "host" || edge_routing.IsHopByHopHeader(k) || connHop.Has(k) ||
+				k == "content-length" || k == "x-forwarded-proto" || k == "x-real-ip" ||
 				(traceparent.Len() > 0 && k == "traceparent") {
 			continue
 		}
 		let v = req.headers.GetOr(k, "")
 		if k == "x-forwarded-for" {
-			if v.Len() > 0 {
+			if trusted && v.Len() > 0 && !edge_core.ContainsCtlOrCrLf(v.Bytes()) {
 				xff = v + ", " + req.clientIp
+			}
+			continue
+		}
+		if k == "forwarded" {
+			if trusted && v.Len() > 0 && !edge_core.ContainsCtlOrCrLf(v.Bytes()) {
+				fwd = v + ", " + fwd
 			}
 			continue
 		}
@@ -270,15 +290,12 @@ fun BuildStreamingUpstreamHead(
 		sb.Append(traceparent)
 		sb.Append("\r\n")
 	}
-	let proto = if forwardedProto.Len() > 0 {
-		forwardedProto
-	} else {
-		"http"
-	}
 	sb.Append("X-Forwarded-For: ")
 	sb.Append(xff)
 	sb.Append("\r\nX-Forwarded-Proto: ")
 	sb.Append(proto)
+	sb.Append("\r\nForwarded: ")
+	sb.Append(fwd)
 	sb.Append("\r\nVia: 1.1 edge\r\n")
 	if head.hasContentLength {
 		sb.Append("Content-Length: ")
@@ -359,6 +376,8 @@ fun ReadAndSanitizeUpstreamRespHead(
 	var clVal: I64 = 0
 	var seenTe = false
 	var isChunked = false
+	let connHop: Map[String, Bool] = [:]
+	let keptHdrs: List[struct(String, String, String)] = []
 	var pos = lineEnd + 2
 	for pos < hdrEnd {
 		let nextEnd = edge_core.FindCrlfFrom(rawSlice, pos)
@@ -373,7 +392,12 @@ fun ReadAndSanitizeUpstreamRespHead(
 			let name = line.Slice(0, col).Trim()
 			let lower = name.ToAsciiLower()
 			let val = line.Slice(col + 1, line.Len()).Trim()
-			if lower == "content-length" {
+			if lower == "connection" {
+				let extra = edge_routing.CollectConnectionHopHeaders(val)
+				for ek in extra.Keys() {
+					connHop.Set(ek, true)
+				}
+			} else if lower == "content-length" {
 				if seenTe || seenCl {
 					return .Err(edge_core.EdgeError.New(.UpstreamError, "ambiguous upstream streaming CL/TE headers"))
 				}
@@ -392,13 +416,21 @@ fun ReadAndSanitizeUpstreamRespHead(
 				seenTe = true
 				isChunked = true
 			} else if !edge_routing.IsHopByHopHeader(lower) {
-				sb.Append(name)
-				sb.Append(": ")
-				sb.Append(val)
-				sb.Append("\r\n")
+				keptHdrs.Push(.(name, lower, val))
 			}
 		}
 		pos = nextEnd + 2
+	}
+	var khi: I64 = 0
+	for khi < keptHdrs.Len() {
+		let h = keptHdrs[khi]
+		if !connHop.Has(h.1) {
+			sb.Append(h.0)
+			sb.Append(": ")
+			sb.Append(h.2)
+			sb.Append("\r\n")
+		}
+		khi += 1
 	}
 	if seenCl {
 		sb.Append("Content-Length: ")
@@ -473,7 +505,7 @@ pub fun StreamForwardTcpToUpstream(
 	upConn.SetReadTimeout(time.Duration.FromMillis(15000))
 	upConn.SetWriteTimeout(time.Duration.FromMillis(15000))
 
-	let upHeadWire = BuildStreamingUpstreamHead(head, addrStr, traceparent, "http")
+	let upHeadWire = BuildStreamingUpstreamHead(head, addrStr, traceparent, "http", pool.TrustedProxies())
 	if !WriteAllTcp(var upConn, upHeadWire.AsSlice()) {
 		pool.FinishNodeTarget(addrStr, false)
 		return .Err(edge_core.EdgeError.New(.UpstreamError, "failed writing streaming request headers"))
@@ -615,7 +647,7 @@ pub fun StreamForwardTlsToUpstream(
 	upConn.SetReadTimeout(time.Duration.FromMillis(15000))
 	upConn.SetWriteTimeout(time.Duration.FromMillis(15000))
 
-	let upHeadWire = BuildStreamingUpstreamHead(head, addrStr, traceparent, "https")
+	let upHeadWire = BuildStreamingUpstreamHead(head, addrStr, traceparent, "https", pool.TrustedProxies())
 	if !WriteAllTcp(var upConn, upHeadWire.AsSlice()) {
 		pool.FinishNodeTarget(addrStr, false)
 		return .Err(edge_core.EdgeError.New(.UpstreamError, "failed writing streaming request headers"))

@@ -33,6 +33,7 @@ pub struct Tls13Listener {
 	listener: net.TcpListener
 	boundPort: U16
 	stopped: ^atomic.Bool
+	inFlight: ^atomic.I64
 }
 
 def Tls13Listener {
@@ -56,11 +57,16 @@ def Tls13Listener {
 			listener: ln
 			boundPort: port
 			stopped: box atomic.Bool.New(false)
+			inFlight: box atomic.I64.New(0)
 		})
 	}
 
 	pub fun Port(self) -> U16 {
 		self.boundPort
+	}
+
+	pub fun ActiveRequests(self) -> I64 {
+		(*self.inFlight).Load()
 	}
 
 	pub fun StartBackground(self) {
@@ -79,7 +85,15 @@ def Tls13Listener {
 						break
 					}
 					let h = self.hooks
-					_ = spawn { HandleTls13Connection(h, tcp) }
+					let flt = self.inFlight
+					let stopFlag = self.stopped
+					_ = (*flt).FetchAdd(1)
+					_ = spawn {
+						defer {
+							_ = (*flt).FetchSub(1)
+						}
+						HandleTls13Connection(h, tcp, stopFlag)
+					}
 				}
 				.Err(_) => {
 					if (*self.stopped).Load() {
@@ -96,9 +110,20 @@ def Tls13Listener {
 		var ln = self.listener
 		ln.Close()
 	}
+
+	pub fun ShutdownAndDrain(self, timeoutMs: I64) -> Bool {
+		self.Shutdown()
+		let limit = if timeoutMs > 0 { timeoutMs } else { 5000 }
+		var waited: I64 = 0
+		for (*self.inFlight).Load() > 0 && waited < limit {
+			time.SleepMillis(10)
+			waited += 10
+		}
+		(*self.inFlight).Load() == 0
+	}
 }
 
-fun HandleTls13Connection(hooks: TlsEngineHooks, tcp0: net.TcpStream) {
+fun HandleTls13Connection(hooks: TlsEngineHooks, tcp0: net.TcpStream, stopped: ^atomic.Bool) {
 	let srvCfg = match hooks.certs.ActiveTls13Config() {
 		.Some(c) => c
 		.None => {
@@ -249,7 +274,7 @@ fun HandleTls13Connection(hooks: TlsEngineHooks, tcp0: net.TcpStream) {
 					req.headers.Set("x-tls-client-cn", peerClientCn)
 				}
 				let resp = hooks.handleRequest(req, "https")
-				let keepAlive = req.keepAlive && handled + 1 < edge_core.MAX_KEEPALIVE_REQUESTS
+				let keepAlive = req.keepAlive && !(*stopped).Load() && handled + 1 < edge_core.MAX_KEEPALIVE_REQUESTS
 				txBuf.Clear()
 				edge_core.SerializeHttp1ResponseInto(txBuf, resp, keepAlive, req.method == "HEAD")
 				match tlsStream.WriteAll(txBuf) {
@@ -257,7 +282,7 @@ fun HandleTls13Connection(hooks: TlsEngineHooks, tcp0: net.TcpStream) {
 					.Err(_) => return
 				}
 				handled += 1
-				if !keepAlive {
+				if !keepAlive || (*stopped).Load() {
 					return
 				}
 			}

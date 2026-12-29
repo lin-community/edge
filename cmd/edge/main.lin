@@ -354,9 +354,9 @@ pub fun Main() -> I64 {
 			}
 			let sigGuard = edge.InstallSignalShutdown((sigName: String) => {
 				Println("edge: received " + sigName + ", shutting down gracefully...")
-				srv.Shutdown()
+				_ = srv.ShutdownAndDrain(5000)
 				if let .Some(tlsSrv) = tlsSrvOpt {
-					tlsSrv.Shutdown()
+					_ = tlsSrv.ShutdownAndDrain(5000)
 				}
 				if let .Some(h3Srv) = h3SrvOpt {
 					h3Srv.Shutdown()
@@ -380,7 +380,7 @@ pub fun Main() -> I64 {
 				Println("edge: received " + sigName + ", shutting down gracefully...")
 				srv.Shutdown()
 				if let .Some(tlsSrv) = tlsSrvOpt {
-					tlsSrv.Shutdown()
+					_ = tlsSrv.ShutdownAndDrain(5000)
 				}
 				if let .Some(h3Srv) = h3SrvOpt {
 					h3Srv.Shutdown()
@@ -393,7 +393,7 @@ pub fun Main() -> I64 {
 	} else if let .Some(tlsSrv) = tlsSrvOpt {
 		let sigGuard = edge.InstallSignalShutdown((sigName: String) => {
 			Println("edge: received " + sigName + ", shutting down gracefully...")
-			tlsSrv.Shutdown()
+			_ = tlsSrv.ShutdownAndDrain(5000)
 			if let .Some(h3Srv) = h3SrvOpt {
 				h3Srv.Shutdown()
 			}

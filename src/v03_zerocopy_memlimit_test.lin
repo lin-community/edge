@@ -7,7 +7,6 @@
 
 import std.fs
 import std.net
-import std.os
 import std.strings
 import std.testing
 import std.time
@@ -258,11 +257,8 @@ fun TestEdgeL4TcpProxySpliceBidirectionalLoopback(t: ^testing.Test) {
 @Test
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 fun TestEdgeSmartHttpSendFileRangeAndTraversalGuards(t: ^testing.Test) {
-	let tmpDir = os.TempDir() + "/edge-sendfile-test-" + time.NowNanos().ToString()
+	let tmpDir = t.TempDir()
 	t.AssertOk(fs.EnsureDir(tmpDir + "/assets"))
-	defer {
-		_ = fs.RemoveAll(tmpDir)
-	}
 
 	let fileLen: I64 = 98_304
 	let payload = List[U8].WithCapacity(fileLen)

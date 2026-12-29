@@ -105,7 +105,7 @@ pub fun TestTomlConfigParseAndAtomicHotReload(t: ^testing.Test) {
 	let toml1 = """
 		[server]
 		listen = "127.0.0.1:8080"
-		static_dir = "/tmp/web"
+		static_dir = "var/www/static"
 
 		[security]
 		allow_loopback_upstreams = true
