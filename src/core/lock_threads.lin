@@ -1,0 +1,26 @@
+//! Coroutine-safe `EdgeLock` implementation for threaded targets.
+
+@file:When(BuildTarget.HAS_THREADS)
+
+/// Portable mutex wrapper (`Channel[Bool](1)` on `HAS_THREADS`, no-op single-thread).
+pub struct EdgeLock {
+	ch: Channel[Bool]
+}
+
+def EdgeLock {
+	pub fun New() -> EdgeLock {
+		let ch: Channel[Bool] = Channel[Bool].New(1)
+		_ = ch.TrySend(true)
+		EdgeLock{ ch: ch }
+	}
+
+	pub fun Lock(self) {
+		let ch = self.ch
+		_ = <-ch
+	}
+
+	pub fun Unlock(self) {
+		let ch = self.ch
+		_ = ch.TrySend(true)
+	}
+}

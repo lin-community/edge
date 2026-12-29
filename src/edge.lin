@@ -35,20 +35,21 @@ pub const DEFAULT_STREAM_THRESHOLD_BYTES: I64 = edge_core.DEFAULT_STREAM_THRESHO
 pub const DEFAULT_MAX_GRPC_FRAME_BYTES: I64 = edge_core.DEFAULT_MAX_GRPC_FRAME_BYTES
 pub const MAX_KEEPALIVE_REQUESTS: I64 = edge_core.MAX_KEEPALIVE_REQUESTS
 
-pub type EdgeErrorKind = edge_core.EdgeErrorKind
-pub type EdgeError = edge_core.EdgeError
-pub type EdgeRequest = edge_core.EdgeRequest
-pub type EdgeResponse = edge_core.EdgeResponse
-pub type EdgeLock = edge_core.EdgeLock
-pub type RouteMatchKind = edge_core.RouteMatchKind
-pub type RouteTarget = edge_core.RouteTarget
-pub type RouteRule = edge_core.RouteRule
-pub type UpstreamTarget = edge_core.UpstreamTarget
-pub type BalancePolicy = edge_core.BalancePolicy
-pub type UpstreamPoolConfig = edge_core.UpstreamPoolConfig
-pub type EdgeConfig = edge_core.EdgeConfig
-pub type ConfigStore = edge_core.ConfigStore
-pub type ParsedHttp1 = edge_core.ParsedHttp1
+pub alias EdgeErrorKind = edge_core.EdgeErrorKind
+pub alias EdgeError = edge_core.EdgeError
+pub alias EdgeRequest = edge_core.EdgeRequest
+pub alias EdgeResponse = edge_core.EdgeResponse
+@When(BuildTarget.HAS_THREADS)
+pub alias EdgeLock = edge_core.EdgeLock
+pub alias RouteMatchKind = edge_core.RouteMatchKind
+pub alias RouteTarget = edge_core.RouteTarget
+pub alias RouteRule = edge_core.RouteRule
+pub alias UpstreamTarget = edge_core.UpstreamTarget
+pub alias BalancePolicy = edge_core.BalancePolicy
+pub alias UpstreamPoolConfig = edge_core.UpstreamPoolConfig
+pub alias EdgeConfig = edge_core.EdgeConfig
+pub alias ConfigStore = edge_core.ConfigStore
+pub alias ParsedHttp1 = edge_core.ParsedHttp1
 
 pub fun HttpReasonPhrase(status: I64) -> String {
 	edge_core.HttpReasonPhrase(status)
@@ -79,11 +80,11 @@ pub fun ValidateUpstreamHost(rawHost: String, allowLoopback: Bool) -> Unit ! Edg
 }
 
 // --- cache ---
-pub type CachedEntry = edge_cache.CachedEntry
-pub type CacheStats = edge_cache.CacheStats
-pub type CdnCache = edge_cache.CdnCache
-pub type SingleflightGroup = edge_cache.SingleflightGroup
-pub type ContentEncoding = edge_cache.ContentEncoding
+pub alias CachedEntry = edge_cache.CachedEntry
+pub alias CacheStats = edge_cache.CacheStats
+pub alias CdnCache = edge_cache.CdnCache
+pub alias SingleflightGroup = edge_cache.SingleflightGroup
+pub alias ContentEncoding = edge_cache.ContentEncoding
 
 pub fun ComputeWeakEtag(body: Slice[U8]) -> String {
 	edge_cache.ComputeWeakEtag(body)
@@ -126,17 +127,19 @@ pub fun MaybeCompressResponse(resp: EdgeResponse, acceptEncoding: String, minByt
 }
 
 // --- routing ---
-pub type RouteTable = edge_routing.RouteTable
-pub type UpstreamNodeStats = edge_routing.UpstreamNodeStats
-pub type UpstreamPool = edge_routing.UpstreamPool
-pub type NacosUpstreamWatcher = edge_routing.NacosUpstreamWatcher
-pub type EtcdUpstreamWatcher = edge_routing.EtcdUpstreamWatcher
-pub type StaticSnapshotWatcher = edge_routing.StaticSnapshotWatcher
-pub type DynamicUpstreamSyncer = edge_routing.DynamicUpstreamSyncer
-pub type WasmSandboxBudget = edge_routing.WasmSandboxBudget
-pub type FnContext = edge_routing.FnContext
-pub type FnStats = edge_routing.FnStats
-pub type FnRuntime = edge_routing.FnRuntime
+pub alias RouteTable = edge_routing.RouteTable
+pub alias UpstreamNodeStats = edge_routing.UpstreamNodeStats
+pub alias UpstreamPool = edge_routing.UpstreamPool
+@When(BuildTarget.HAS_NET)
+pub alias NacosUpstreamWatcher = edge_routing.NacosUpstreamWatcher
+@When(BuildTarget.HAS_NET)
+pub alias EtcdUpstreamWatcher = edge_routing.EtcdUpstreamWatcher
+pub alias StaticSnapshotWatcher = edge_routing.StaticSnapshotWatcher
+pub alias DynamicUpstreamSyncer = edge_routing.DynamicUpstreamSyncer
+pub alias WasmSandboxBudget = edge_routing.WasmSandboxBudget
+pub alias FnContext = edge_routing.FnContext
+pub alias FnStats = edge_routing.FnStats
+pub alias FnRuntime = edge_routing.FnRuntime
 
 pub fun WildcardMatch(pattern: String, text: String) -> Bool {
 	edge_routing.WildcardMatch(pattern, text)
@@ -196,9 +199,9 @@ pub fun MapEtcdPairsToTargets(pairs: List[etcd.KvPair]) -> List[UpstreamTarget] 
 // --- proxy ---
 pub const STREAM_CHUNK_BYTES: I64 = edge_proxy.STREAM_CHUNK_BYTES
 
-pub type ParsedHttp1Head = edge_proxy.ParsedHttp1Head
-pub type WebSocketProxyLimits = edge_proxy.WebSocketProxyLimits
-pub type GrpcFrame = edge_proxy.GrpcFrame
+pub alias ParsedHttp1Head = edge_proxy.ParsedHttp1Head
+pub alias WebSocketProxyLimits = edge_proxy.WebSocketProxyLimits
+pub alias GrpcFrame = edge_proxy.GrpcFrame
 
 pub fun TryParseHttp1RequestHead(raw: Slice[U8], maxBodyBytes: I64, clientIp: String) -> ?ParsedHttp1Head ! EdgeError {
 	edge_proxy.TryParseHttp1RequestHead(raw, maxBodyBytes, clientIp)
@@ -314,10 +317,10 @@ pub fun ForwardGrpcToUpstreamPool(
 }
 
 // --- tls ---
-pub type AcmeChallengeStore = edge_tls.AcmeChallengeStore
-pub type TlsProfile = edge_tls.TlsProfile
-pub type CertBundle = edge_tls.CertBundle
-pub type CertManager = edge_tls.CertManager
+pub alias AcmeChallengeStore = edge_tls.AcmeChallengeStore
+pub alias TlsProfile = edge_tls.TlsProfile
+pub alias CertBundle = edge_tls.CertBundle
+pub alias CertManager = edge_tls.CertManager
 
 pub fun IsValidAcmeToken(token: String) -> Bool {
 	edge_tls.IsValidAcmeToken(token)
@@ -346,9 +349,9 @@ pub fun DispatchH3Request(
 // --- ops ---
 pub const DEFAULT_MAX_RETAINED_SPANS: I64 = edge_ops.DEFAULT_MAX_RETAINED_SPANS
 
-pub type RequestTrace = edge_ops.RequestTrace
-pub type EdgeTracer = edge_ops.EdgeTracer
-pub type EdgeMetrics = edge_ops.EdgeMetrics
+pub alias RequestTrace = edge_ops.RequestTrace
+pub alias EdgeTracer = edge_ops.EdgeTracer
+pub alias EdgeMetrics = edge_ops.EdgeMetrics
 
 pub fun NormalizeRouteLabel(routeLabel: String) -> String {
 	edge_ops.NormalizeRouteLabel(routeLabel)
@@ -402,8 +405,8 @@ pub fun RenderEdgeDashboardHtml(
 }
 
 // --- server ---
-pub type EdgeEngine = edge_server.EdgeEngine
-pub type SmartEdgeHandler = edge_server.SmartEdgeHandler
+pub alias EdgeEngine = edge_server.EdgeEngine
+pub alias SmartEdgeHandler = edge_server.SmartEdgeHandler
 
 pub fun BuildEdgeHttpLimits(cfg: EdgeConfig) -> smart_http.HttpLimits {
 	edge_server.BuildEdgeHttpLimits(cfg)

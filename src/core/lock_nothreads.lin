@@ -1,0 +1,18 @@
+//! Single-threaded no-op `EdgeLock` implementation for non-threaded targets.
+
+@file:When(!BuildTarget.HAS_THREADS)
+
+/// Portable mutex wrapper (`Channel[Bool](1)` on `HAS_THREADS`, no-op single-thread).
+pub struct EdgeLock {
+	dummy: Bool
+}
+
+def EdgeLock {
+	pub fun New() -> EdgeLock {
+		EdgeLock{ dummy: false }
+	}
+
+	pub fun Lock(self) {}
+
+	pub fun Unlock(self) {}
+}

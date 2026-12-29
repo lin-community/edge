@@ -252,47 +252,6 @@ pub fun SerializeHttp1ResponseInto(dst: List[U8], resp: EdgeResponse, keepAlive:
 	}
 }
 
-/// Portable mutex wrapper (`Channel[Bool](1)` on `HAS_THREADS`, no-op single-thread).
-@When(BuildTarget.HAS_THREADS)
-pub struct EdgeLock {
-	ch: Channel[Bool]
-}
-
-@When(BuildTarget.HAS_THREADS)
-def EdgeLock {
-	pub fun New() -> EdgeLock {
-		let ch: Channel[Bool] = Channel[Bool].New(1)
-		_ = ch.TrySend(true)
-		EdgeLock{ ch: ch }
-	}
-
-	pub fun Lock(self) {
-		let ch = self.ch
-		_ = <-ch
-	}
-
-	pub fun Unlock(self) {
-		let ch = self.ch
-		_ = ch.TrySend(true)
-	}
-}
-
-@When(!BuildTarget.HAS_THREADS)
-pub struct EdgeLock {
-	dummy: Bool
-}
-
-@When(!BuildTarget.HAS_THREADS)
-def EdgeLock {
-	pub fun New() -> EdgeLock {
-		EdgeLock{ dummy: false }
-	}
-
-	pub fun Lock(self) {}
-
-	pub fun Unlock(self) {}
-}
-
 /// Default request body size threshold above which `edge` switches to constant-memory streaming.
 pub const DEFAULT_STREAM_THRESHOLD_BYTES: I64 = 262_144
 
