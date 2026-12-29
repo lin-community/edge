@@ -86,6 +86,7 @@ pub import edge.routing {
 	MapNacosInstancesToTargets
 	ParseEtcdEndpointValue
 	ParseUpstreamResponse
+	RouteStore
 	RouteTable
 	StaticSnapshotWatcher
 	UpstreamNodeStats

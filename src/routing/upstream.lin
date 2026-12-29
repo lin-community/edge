@@ -11,6 +11,7 @@ import edge.core as edge_core
 struct UpstreamNode {
 	host: String
 	port: I64
+	addr: String
 	weight: I64
 	currentWeight: I64
 	activeConns: I64
@@ -30,6 +31,8 @@ pub struct UpstreamNodeStats {
 	pub totalErrors: I64
 }
 
+const UPSTREAM_IDLE_POOL_CAP: I64 = 64
+
 struct UpstreamPoolState {
 	name: String
 	policy: edge_core.BalancePolicy
@@ -41,6 +44,7 @@ struct UpstreamPoolState {
 	upstreamTimeoutMs: I64
 	trustedProxies: List[String]
 	snapshotEpoch: I64
+	idlePools: Map[String, Channel[net.TcpStream]]
 }
 
 /// Thread-safe L7 upstream load-balancing pool with per-node `resilience.CircuitBreaker`
@@ -85,6 +89,7 @@ def UpstreamPool {
 			nodes.Push(UpstreamNode{
 				host: t.host
 				port: t.port
+				addr: t.host + ":" + t.port.ToString()
 				weight: if t.weight < 1 { 1 } else { t.weight }
 				currentWeight: 0
 				activeConns: 0
@@ -106,6 +111,7 @@ def UpstreamPool {
 				upstreamTimeoutMs: 5000
 				trustedProxies: []
 				snapshotEpoch: 1
+				idlePools: [:]
 			}
 			lock: edge_core.EdgeLock.New()
 		})
@@ -155,6 +161,7 @@ def UpstreamPool {
 					nextNodes.Push(UpstreamNode{
 						host: old.host
 						port: old.port
+						addr: old.addr
 						weight: t.weight
 						currentWeight: 0
 						activeConns: old.activeConns
@@ -175,6 +182,7 @@ def UpstreamPool {
 				nextNodes.Push(UpstreamNode{
 					host: t.host
 					port: t.port
+					addr: key
 					weight: t.weight
 					currentWeight: 0
 					activeConns: 0
@@ -186,13 +194,26 @@ def UpstreamPool {
 			ni += 1
 		}
 
-		// Move removed nodes that still have in-flight requests into drainingNodes.
+		// Move removed nodes that still have in-flight requests into drainingNodes and close stale idle sockets.
 		var ri: I64 = 0
 		for ri < (*st).nodes.Len() {
 			let old = (*st).nodes[ri]
-			let key = old.host + ":" + old.port.ToString()
-			if !keptAddrs.Has(key) && old.activeConns > 0 {
-				(*st).drainingNodes.Push(old)
+			if !keptAddrs.Has(old.addr) {
+				if old.activeConns > 0 {
+					(*st).drainingNodes.Push(old)
+				}
+				if let .Some(ch) = (*st).idlePools.Get(old.addr) {
+					for {
+						match ch.TryRecv() {
+							.Ok(s0) => {
+								var s = s0
+								s.Close()
+							}
+							_ => break
+						}
+					}
+					_ = (*st).idlePools.Delete(old.addr)
+				}
 			}
 			ri += 1
 		}
@@ -316,7 +337,77 @@ def UpstreamPool {
 		(*st).nodes[bestIdx].activeConns += 1
 		(*st).nodes[bestIdx].totalReqs += 1
 		let nd = (*st).nodes[bestIdx]
-		.Some(.(nd.host, nd.host + ":" + nd.port.ToString()))
+		.Some(.(nd.host, nd.addr))
+	}
+
+	/// Single-lock fast path returning `(host, addr, allowLoopback, timeoutMs, trustedProxies, idlePool)`
+	/// in one critical section (eliminating 4 mutex locks + list copy per proxied request).
+	fun PickNodeContext(self) -> ?struct(String, String, Bool, I64, List[String], Channel[net.TcpStream]) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		let n = (*st).nodes.Len()
+		if n == 0 {
+			return .None
+		}
+		let nowMs = resilience.MonotonicNowMs()
+		var bestIdx: I64 = -1
+		match (*st).policy {
+			.WeightedRoundRobin => {
+				if n == 1 {
+					if (*st).nodes[0].breaker.AllowAt(nowMs) {
+						bestIdx = 0
+					}
+				} else {
+					var totalWeight: I64 = 0
+					var bestCw: I64 = -0x7FFFFFFFFFFFFFFF
+					var i: I64 = 0
+					for i < n {
+						if (*st).nodes[i].breaker.AllowAt(nowMs) {
+							(*st).nodes[i].currentWeight += (*st).nodes[i].weight
+							totalWeight += (*st).nodes[i].weight
+							if (*st).nodes[i].currentWeight > bestCw {
+								bestCw = (*st).nodes[i].currentWeight
+								bestIdx = i
+							}
+						}
+						i += 1
+					}
+					if bestIdx >= 0 {
+						(*st).nodes[bestIdx].currentWeight -= totalWeight
+					}
+				}
+			}
+			.LeastConn => {
+				var minScore: I64 = 0x7FFFFFFFFFFFFFFF
+				var i: I64 = 0
+				for i < n {
+					if (*st).nodes[i].breaker.AllowAt(nowMs) {
+						let score = (*st).nodes[i].activeConns * 1000 / (*st).nodes[i].weight
+						if score < minScore {
+							minScore = score
+							bestIdx = i
+						}
+					}
+					i += 1
+				}
+			}
+		}
+		if bestIdx < 0 {
+			return .None
+		}
+		(*st).nodes[bestIdx].activeConns += 1
+		(*st).nodes[bestIdx].totalReqs += 1
+		let nd = (*st).nodes[bestIdx]
+		let idleCh = match (*st).idlePools.Get(nd.addr) {
+			.Some(ch) => ch
+			.None => {
+				let ch = Channel[net.TcpStream].New(UPSTREAM_IDLE_POOL_CAP)
+				(*st).idlePools.Set(nd.addr, ch)
+				ch
+			}
+		}
+		.Some(.(nd.host, nd.addr, (*st).allowLoopback, (*st).upstreamTimeoutMs, (*st).trustedProxies, idleCh))
 	}
 
 	/// Releases an active connection slot for `addrStr` across active or draining nodes and
@@ -328,8 +419,7 @@ def UpstreamPool {
 		let nowMs = resilience.MonotonicNowMs()
 		var i: I64 = 0
 		for i < (*st).nodes.Len() {
-			let nd = (*st).nodes[i]
-			if nd.host + ":" + nd.port.ToString() == addrStr {
+			if (*st).nodes[i].addr == addrStr {
 				if (*st).nodes[i].activeConns > 0 {
 					(*st).nodes[i].activeConns -= 1
 				}
@@ -349,7 +439,7 @@ def UpstreamPool {
 		var updated = false
 		for di < (*st).drainingNodes.Len() {
 			var dn = (*st).drainingNodes[di]
-			if !updated && dn.host + ":" + dn.port.ToString() == addrStr {
+			if !updated && dn.addr == addrStr {
 				if dn.activeConns > 0 {
 					dn.activeConns -= 1
 				}
@@ -480,12 +570,34 @@ def UpstreamPool {
 	}
 }
 
-/// Returns `true` for RFC 9110 hop-by-hop headers that must be stripped before proxying.
+/// Returns `true` for RFC 9110 hop-by-hop headers that must be stripped before proxying (O(1) length dispatch).
 pub fun IsHopByHopHeader(lowerName: String) -> Bool {
-	lowerName == "connection" || lowerName == "keep-alive" ||
-		lowerName == "proxy-authenticate" || lowerName == "proxy-authorization" ||
-		lowerName == "te" || lowerName == "trailer" || lowerName == "trailers" ||
-		lowerName == "transfer-encoding" || lowerName == "upgrade"
+	match lowerName.Len() {
+		2 => lowerName == "te"
+		7 => lowerName == "trailer" || lowerName == "upgrade"
+		8 => lowerName == "trailers"
+		10 => lowerName == "connection" || lowerName == "keep-alive"
+		17 => lowerName == "transfer-encoding"
+		18 => lowerName == "proxy-authenticate"
+		19 => lowerName == "proxy-authorization"
+		_ => false
+	}
+}
+
+/// Fast check avoiding `Map` allocation when `Connection` is empty, `"keep-alive"`, or `"close"`.
+fun HasCustomConnectionTokens(connVal: String) -> Bool {
+	let n = connVal.Len()
+	if n == 0 {
+		return false
+	}
+	if n == 10 && (connVal == "keep-alive" || connVal == "Keep-Alive") {
+		return false
+	}
+	if n == 5 && (connVal == "close" || connVal == "Close") {
+		return false
+	}
+	let lower = connVal.Trim().ToAsciiLower()
+	lower.Len() > 0 && lower != "keep-alive" && lower != "close"
 }
 
 /// Parses RFC 9110 §7.6.1 `Connection` header tokens into a lowercase set of additional
@@ -543,28 +655,34 @@ pub fun IsIdempotentMethod(method: String) -> Bool {
 	method == "GET" || method == "HEAD" || method == "OPTIONS"
 }
 
-/// Encodes an outbound HTTP/1.1 proxy request, stripping RFC 9110 hop-by-hop + `Connection`-nominated
-/// headers, preventing untrusted `X-Forwarded-For`/`Forwarded`/`X-Forwarded-Proto`/`X-Real-IP`
-/// spoofing unless `req.clientIp` is in `trustedProxies`, and injecting `Via: 1.1 edge` + `traceparent`.
-pub fun BuildUpstreamRequestBytesTrusted(
+fun BuildUpstreamRequestHeadStr(
 	req: edge_core.EdgeRequest,
 	upstreamHostPort: String,
 	traceparent: String,
 	forwardedProto: String,
 	trustedProxies: List[String],
-) -> List[U8] {
+	keepAlive: Bool,
+) -> String {
 	let sb = StringBuilder.WithCapacity(320)
 	sb.Append(req.method)
 	sb.Append(" ")
 	sb.Append(req.target)
-	sb.Append(" HTTP/1.1\r\n")
-	sb.Append("Host: ")
+	sb.Append(" HTTP/1.1\r\nHost: ")
 	sb.Append(upstreamHostPort)
-	sb.Append("\r\n")
-	sb.Append("Connection: close\r\n")
+	if keepAlive {
+		sb.Append("\r\nConnection: keep-alive\r\n")
+	} else {
+		sb.Append("\r\nConnection: close\r\n")
+	}
 
-	let connHop = CollectConnectionHopHeaders(req.Header("connection"))
-	let trusted = IsTrustedProxy(req.clientIp, trustedProxies)
+	let connHdr = req.Header("connection")
+	let hasCustomConnHop = HasCustomConnectionTokens(connHdr)
+	let connHop: Map[String, Bool] = if hasCustomConnHop {
+		CollectConnectionHopHeaders(connHdr)
+	} else {
+		[:]
+	}
+	let trusted = trustedProxies.Len() > 0 && IsTrustedProxy(req.clientIp, trustedProxies)
 	let proto = if forwardedProto.Len() > 0 {
 		forwardedProto
 	} else {
@@ -573,8 +691,8 @@ pub fun BuildUpstreamRequestBytesTrusted(
 	var xff = req.clientIp
 	var forwardedVal = FormatForwardedElement(req.clientIp, proto)
 	for k in req.headers.Keys() {
-		if k == "host" || IsHopByHopHeader(k) || connHop.Has(k) || k == "content-length" ||
-				k == "x-forwarded-proto" || k == "x-real-ip" ||
+		if k == "host" || IsHopByHopHeader(k) || (hasCustomConnHop && connHop.Has(k)) ||
+				k == "content-length" || k == "x-forwarded-proto" || k == "x-real-ip" ||
 				(traceparent.Len() > 0 && k == "traceparent") {
 			continue
 		}
@@ -614,7 +732,20 @@ pub fun BuildUpstreamRequestBytesTrusted(
 		sb.Append("\r\n")
 	}
 	sb.Append("\r\n")
-	let head = sb.Build()
+	sb.Build()
+}
+
+/// Encodes an outbound HTTP/1.1 proxy request, stripping RFC 9110 hop-by-hop + `Connection`-nominated
+/// headers, preventing untrusted `X-Forwarded-For`/`Forwarded`/`X-Forwarded-Proto`/`X-Real-IP`
+/// spoofing unless `req.clientIp` is in `trustedProxies`, and injecting `Via: 1.1 edge` + `traceparent`.
+pub fun BuildUpstreamRequestBytesTrusted(
+	req: edge_core.EdgeRequest,
+	upstreamHostPort: String,
+	traceparent: String,
+	forwardedProto: String,
+	trustedProxies: List[String],
+) -> List[U8] {
+	let head = BuildUpstreamRequestHeadStr(req, upstreamHostPort, traceparent, forwardedProto, trustedProxies, false)
 	let out = List[U8].WithCapacity(head.Len() + req.body.Len())
 	out.AppendSlice(head.Bytes())
 	if req.body.Len() > 0 {
@@ -812,8 +943,8 @@ pub fun ParseUpstreamResponse(raw: Slice[U8], maxResponseBytes: I64) -> edge_cor
 	})
 }
 
-/// Forwards an HTTP/1.1 request over TCP to `pool` with SSRF re-validation, WRR/LeastConn,
-/// circuit breaker protection, automatic idempotent retry, and W3C `traceparent` injection.
+/// Forwards an HTTP/1.1 request over pooled keep-alive TCP to `pool` with SSRF re-validation,
+/// WRR/LeastConn, circuit breaker protection, automatic idempotent retry, and W3C `traceparent` injection.
 /// Returns `(EdgeResponse, retriesPerformed)`.
 @When(BuildTarget.HAS_NET)
 pub fun ForwardToUpstreamPoolTraced(
@@ -827,15 +958,30 @@ pub fun ForwardToUpstreamPoolTraced(
 	var attempt: I64 = 0
 	var lastErr = edge_core.EdgeError.New(.UpstreamError, "no healthy upstream targets available")
 	for attempt < maxAttempts {
-		let picked = match pool.PickNodeTarget() {
+		let ctx = match pool.PickNodeContext() {
 			.Some(p) => p
 			.None => return .Err(lastErr)
 		}
-		try edge_core.ValidateUpstreamHost(picked.0, pool.AllowLoopback())
-		let addrStr = picked.1
-		let timeoutMs = pool.UpstreamTimeoutMs()
-		let trustedProxies = pool.TrustedProxies()
-		match ForwardOnceTcpTraced(addrStr, req, maxResponseBytes, traceparent, forwardedProto, timeoutMs, trustedProxies) {
+		let host = ctx.0
+		let addrStr = ctx.1
+		let allowLoopback = ctx.2
+		let timeoutMs = ctx.3
+		let trustedProxies = ctx.4
+		let idleCh = ctx.5
+		if let .Err(ve) = edge_core.ValidateUpstreamHost(host, allowLoopback) {
+			pool.FinishNodeTarget(addrStr, false)
+			return .Err(ve)
+		}
+		match ForwardOnceTcpPooledTraced(
+			addrStr,
+			idleCh,
+			req,
+			maxResponseBytes,
+			traceparent,
+			forwardedProto,
+			timeoutMs,
+			trustedProxies,
+		) {
 			.Ok(resp) => {
 				let healthy = resp.status < 500
 				pool.FinishNodeTarget(addrStr, healthy)
@@ -864,54 +1010,268 @@ pub fun ForwardToUpstreamPool(
 }
 
 @When(BuildTarget.HAS_NET)
-fun ForwardOnceTcpTraced(
-	addrStr: String,
-	req: edge_core.EdgeRequest,
+fun ReadFramedUpstreamResponse(
+	var conn: net.TcpStream,
+	reqMethod: String,
 	maxResponseBytes: I64,
-	traceparent: String,
-	forwardedProto: String,
-	timeoutMs: I64,
-	trustedProxies: List[String],
-) -> edge_core.EdgeResponse ! edge_core.EdgeError {
-	let addr = match net.SocketAddr.Parse(addrStr) {
-		.Some(a) => a
-		.None => return .Err(edge_core.EdgeError.New(.UpstreamError, "invalid upstream socket addr: " + addrStr))
-	}
-	var conn = match net.TcpStream.Connect(addr) {
-		.Ok(s) => s
-		.Err(e) => return .Err(edge_core.EdgeError.New(.UpstreamError, "connect upstream failed: " + e.ToString()))
-	}
-	defer conn.Close()
-	let effTimeout = if timeoutMs >= 50 { timeoutMs } else { 5000 }
-	conn.SetReadTimeout(time.Duration.FromMillis(effTimeout))
-	conn.SetWriteTimeout(time.Duration.FromMillis(effTimeout))
+) -> struct(edge_core.EdgeResponse, Bool) ! edge_core.EdgeError {
+	let respBuf = List[U8].WithCapacity(2048)
+	let delim = "\r\n\r\n".Bytes()
+	var hdrEnd: I64 = -1
+	var readTimedOut = false
+	var timeoutMsg = ""
 
-	let wireReq = BuildUpstreamRequestBytesTrusted(req, addrStr, traceparent, forwardedProto, trustedProxies)
-	let sl = wireReq.AsSlice()
-	var written: I64 = 0
-	for written < sl.Len() {
-		match conn.Write(sl[written..sl.Len()]) {
+	// 1. Read until `\r\n\r\n` header terminator.
+	for hdrEnd < 0 {
+		let remainCap = 65536 - respBuf.Len()
+		if remainCap <= 0 {
+			return .Err(edge_core.EdgeError.New(.UpstreamError, "upstream HTTP response headers exceed 64 KiB"))
+		}
+		let chunk = if remainCap > 4096 { 4096 } else { remainCap }
+		match conn.Read(respBuf, chunk) {
 			.Ok(n) => {
-				if n <= 0 {
-					return .Err(edge_core.EdgeError.New(.UpstreamError, "short write to upstream"))
+				if n == 0 {
+					return .Err(edge_core.EdgeError.New(.UpstreamError, "upstream EOF before response headers"))
 				}
-				written += n
 			}
 			.Err(e) => {
 				let es = e.ToString()
 				if es.Contains("TimedOut") || es.Contains("timed out") || es.Contains("WouldBlock") {
 					return .Err(edge_core.EdgeError.New(.UpstreamError, "upstream timeout: " + es))
 				}
-				return .Err(edge_core.EdgeError.New(.UpstreamError, "write upstream failed: " + es))
+				return .Err(edge_core.EdgeError.New(.UpstreamError, "read upstream failed: " + es))
 			}
+		}
+		hdrEnd = bytes.FindBytesSlice(respBuf.AsSlice(), delim)
+	}
+
+	// 2. Parse status line & response headers (exact framing + RFC 9110 hop-by-hop stripping).
+	let rawHead = respBuf.AsSlice()
+	let lineEnd = edge_core.FindCrlfFrom(rawHead, 0)
+	if lineEnd <= 0 {
+		return .Err(edge_core.EdgeError.New(.UpstreamError, "malformed upstream status line"))
+	}
+	let statusLine = String.FromBytes(rawHead[0..lineEnd])
+	let sp1 = match statusLine.IndexOf(" ") {
+		.Some(i) => i
+		.None => return .Err(edge_core.EdgeError.New(.UpstreamError, "malformed upstream status line"))
+	}
+	let isHttp10 = statusLine.StartsWith("HTTP/1.0")
+	let rest = statusLine.Slice(sp1 + 1, statusLine.Len())
+	let codeStr = match rest.IndexOf(" ") {
+		.Some(i) => rest.Slice(0, i)
+		.None => rest
+	}
+	let status = match edge_core.ParseStrictDecimalI64(codeStr) {
+		.Some(c) => c
+		.None => return .Err(edge_core.EdgeError.New(.UpstreamError, "invalid upstream status code"))
+	}
+
+	let headers: Map[String, String] = [:]
+	var hasCustomConnHop = false
+	let connHop: Map[String, Bool] = [:]
+	var serverClose = isHttp10
+	var isChunked = false
+	var seenTe = false
+	var seenCl = false
+	var expectedCl: I64 = -1
+	var pos = lineEnd + 2
+	for pos < hdrEnd {
+		let nextEnd = edge_core.FindCrlfFrom(rawHead, pos)
+		if nextEnd < 0 || nextEnd > hdrEnd {
+			break
+		}
+		if edge_core.ContainsCtlOrCrLf(rawHead[pos..nextEnd]) {
+			return .Err(edge_core.EdgeError.New(.SmugglingBlocked, "control char in upstream response header"))
+		}
+		let lineSlice = rawHead[pos..nextEnd]
+		var col: I64 = -1
+		var ci: I64 = 0
+		for ci < lineSlice.Len() {
+			if lineSlice[ci] == b':' {
+				col = ci
+				break
+			}
+			ci += 1
+		}
+		if col > 0 {
+			let nameSlice = lineSlice[0..col]
+			let lower = match edge_core.MatchKnownLowerHeader(nameSlice) {
+				.Some(k) => k
+				.None => String.FromBytes(nameSlice).Trim().ToAsciiLower()
+			}
+			var vs = col + 1
+			var ve = lineSlice.Len()
+			for vs < ve && (lineSlice[vs] == b' ' || lineSlice[vs] == b'\t') {
+				vs += 1
+			}
+			for ve > vs && (lineSlice[ve - 1] == b' ' || lineSlice[ve - 1] == b'\t') {
+				ve -= 1
+			}
+			let val = String.FromBytes(lineSlice[vs..ve])
+			if lower == "connection" {
+				if val == "close" || val == "Close" || val.ToAsciiLower().Contains("close") {
+					serverClose = true
+				} else if isHttp10 && val.ToAsciiLower().Contains("keep-alive") {
+					serverClose = false
+				}
+				if HasCustomConnectionTokens(val) {
+					hasCustomConnHop = true
+					let extra = CollectConnectionHopHeaders(val)
+					for ek in extra.Keys() {
+						connHop.Set(ek, true)
+					}
+				}
+			} else if lower == "transfer-encoding" {
+				if seenCl {
+					return .Err(edge_core.EdgeError.New(.UpstreamError, "ambiguous upstream CL+TE response rejected"))
+				}
+				if seenTe || val.ToAsciiLower() != "chunked" {
+					return .Err(edge_core.EdgeError.New(.UpstreamError, "unsupported upstream Transfer-Encoding rejected"))
+				}
+				seenTe = true
+				isChunked = true
+			} else if lower == "content-length" {
+				if seenTe {
+					return .Err(edge_core.EdgeError.New(.UpstreamError, "ambiguous upstream TE+CL response rejected"))
+				}
+				if seenCl {
+					return .Err(edge_core.EdgeError.New(.UpstreamError, "duplicate upstream Content-Length rejected"))
+				}
+				let parsedCl = match edge_core.ParseStrictDecimalI64(val) {
+					.Some(n) => n
+					.None => return .Err(edge_core.EdgeError.New(.UpstreamError, "invalid upstream Content-Length"))
+				}
+				if parsedCl > maxResponseBytes {
+					return .Err(edge_core.EdgeError.New(.PayloadTooLarge, "upstream Content-Length exceeds maxResponseBytes"))
+				}
+				seenCl = true
+				expectedCl = parsedCl
+			}
+			if !IsHopByHopHeader(lower) && lower != "content-length" {
+				let name = String.FromBytes(nameSlice).Trim()
+				headers.Set(name, val)
+			}
+		}
+		pos = nextEnd + 2
+	}
+	if hasCustomConnHop {
+		let toDelete: List[String] = []
+		for hk in headers.Keys() {
+			if connHop.Has(hk.ToAsciiLower()) {
+				toDelete.Push(hk)
+			}
+		}
+		var di: I64 = 0
+		for di < toDelete.Len() {
+			_ = headers.Delete(toDelete[di])
+			di += 1
 		}
 	}
 
-	let respBuf = List[U8].WithCapacity(4096)
-	var readTimedOut = false
-	var timeoutMsg = ""
+	let bodyStart = hdrEnd + 4
+	let noBodyStatus = reqMethod == "HEAD" || status == 204 || status == 304 || (status >= 100 && status < 200)
+	if noBodyStatus {
+		let reusable = !serverClose && respBuf.Len() == bodyStart
+		return .Ok(.(edge_core.EdgeResponse{
+			status: status
+			reason: edge_core.HttpReasonPhrase(status)
+			headers: headers
+			body: []
+		}, reusable))
+	}
+
+	// 3a. Exact Content-Length fast path (no waiting for EOF -> enables HTTP/1.1 Keep-Alive reuse!).
+	if seenCl {
+		let totalNeeded = bodyStart + expectedCl
+		if expectedCl > 0 {
+			respBuf.Reserve(totalNeeded - respBuf.Len())
+		}
+		for respBuf.Len() < totalNeeded {
+			let rem = totalNeeded - respBuf.Len()
+			let chunk = if rem > 32768 { 32768 } else { rem }
+			match conn.Read(respBuf, chunk) {
+				.Ok(n) => {
+					if n == 0 {
+						return .Err(edge_core.EdgeError.New(.UpstreamError, "truncated upstream HTTP response body"))
+					}
+				}
+				.Err(e) => {
+					let es = e.ToString()
+					if es.Contains("TimedOut") || es.Contains("timed out") || es.Contains("WouldBlock") {
+						return .Err(edge_core.EdgeError.New(.UpstreamError, "upstream timeout: " + es))
+					}
+					return .Err(edge_core.EdgeError.New(.UpstreamError, "read upstream body failed: " + es))
+				}
+			}
+		}
+		let body = List[U8].WithCapacity(expectedCl)
+		if expectedCl > 0 {
+			body.AppendSlice(respBuf.AsSlice()[bodyStart..totalNeeded])
+		}
+		let reusable = !serverClose && respBuf.Len() == totalNeeded
+		return .Ok(.(edge_core.EdgeResponse{
+			status: status
+			reason: edge_core.HttpReasonPhrase(status)
+			headers: headers
+			body: body
+		}, reusable))
+	}
+
+	// 3b. Chunked Transfer-Encoding: read incrementally until `0\r\n\r\n` terminator.
+	if isChunked {
+		let maxChunkWire = maxResponseBytes + 65536
+		for true {
+			let bSlice = respBuf.AsSlice()[bodyStart..respBuf.Len()]
+			if bSlice.Len() >= 5 {
+				match DecodeChunkedBody(bSlice, maxResponseBytes) {
+					.Ok(decoded) => {
+						return .Ok(.(edge_core.EdgeResponse{
+							status: status
+							reason: edge_core.HttpReasonPhrase(status)
+							headers: headers
+							body: decoded
+						}, !serverClose))
+					}
+					.Err(ce) => {
+						if ce.kind == .PayloadTooLarge {
+							return .Err(ce)
+						}
+					}
+				}
+			}
+			let rem = maxChunkWire - (respBuf.Len() - bodyStart)
+			if rem <= 0 {
+				return .Err(edge_core.EdgeError.New(.PayloadTooLarge, "upstream chunked response exceeds limit"))
+			}
+			let chunk = if rem > 16384 { 16384 } else { rem }
+			match conn.Read(respBuf, chunk) {
+				.Ok(n) => {
+					if n == 0 {
+						break
+					}
+				}
+				.Err(e) => {
+					let es = e.ToString()
+					if es.Contains("TimedOut") || es.Contains("timed out") || es.Contains("WouldBlock") {
+						return .Err(edge_core.EdgeError.New(.UpstreamError, "upstream timeout: " + es))
+					}
+					return .Err(edge_core.EdgeError.New(.UpstreamError, "read upstream chunked failed: " + es))
+				}
+			}
+		}
+		let decoded = try DecodeChunkedBody(respBuf.AsSlice()[bodyStart..respBuf.Len()], maxResponseBytes)
+		return .Ok(.(edge_core.EdgeResponse{
+			status: status
+			reason: edge_core.HttpReasonPhrase(status)
+			headers: headers
+			body: decoded
+		}, false))
+	}
+
+	// 3c. Close-delimited response (no CL / no chunked): read until EOF and never return to pool.
 	for true {
-		let remainCap = maxResponseBytes - respBuf.Len()
+		let remainCap = maxResponseBytes - (respBuf.Len() - bodyStart)
 		if remainCap <= 0 {
 			return .Err(edge_core.EdgeError.New(.PayloadTooLarge, "upstream response exceeds limit"))
 		}
@@ -933,14 +1293,129 @@ fun ForwardOnceTcpTraced(
 		}
 	}
 	if readTimedOut {
-		if respBuf.Len() == 0 {
-			return .Err(edge_core.EdgeError.New(.UpstreamError, "upstream timeout: " + timeoutMsg))
-		}
-		// If upstream timed out after sending a partial response, attempt strict parse; fail with timeout if incomplete.
-		match ParseUpstreamResponse(respBuf.AsSlice(), maxResponseBytes) {
-			.Ok(r) => return .Ok(r)
-			.Err(_) => return .Err(edge_core.EdgeError.New(.UpstreamError, "upstream timeout: " + timeoutMsg))
+		return .Err(edge_core.EdgeError.New(.UpstreamError, "upstream timeout: " + timeoutMsg))
+	}
+	let bodyLen = respBuf.Len() - bodyStart
+	let body = List[U8].WithCapacity(bodyLen)
+	if bodyLen > 0 {
+		body.AppendSlice(respBuf.AsSlice()[bodyStart..respBuf.Len()])
+	}
+	.Ok(.(edge_core.EdgeResponse{
+		status: status
+		reason: edge_core.HttpReasonPhrase(status)
+		headers: headers
+		body: body
+	}, false))
+}
+
+@When(BuildTarget.HAS_NET)
+fun WriteUpstreamRequestVectored(
+	var conn: net.TcpStream,
+	headBytes: Slice[U8],
+	bodyBytes: Slice[U8],
+) -> Unit ! edge_core.EdgeError {
+	let wRes = if bodyBytes.Len() > 0 {
+		let iov: Array[Slice[U8], 2] = [headBytes, bodyBytes]
+		conn.WriteAllVectored(iov.AsSlice())
+	} else {
+		let iov: Array[Slice[U8], 1] = [headBytes]
+		conn.WriteAllVectored(iov.AsSlice())
+	}
+	match wRes {
+		.Ok(_) => .Ok(.())
+		.Err(e) => {
+			let es = e.ToString()
+			if es.Contains("TimedOut") || es.Contains("timed out") || es.Contains("WouldBlock") {
+				return .Err(edge_core.EdgeError.New(.UpstreamError, "upstream timeout: " + es))
+			}
+			.Err(edge_core.EdgeError.New(.UpstreamError, "write upstream failed: " + es))
 		}
 	}
-	ParseUpstreamResponse(respBuf.AsSlice(), maxResponseBytes)
+}
+
+@When(BuildTarget.HAS_NET)
+fun ForwardOnceTcpPooledTraced(
+	addrStr: String,
+	idleCh: Channel[net.TcpStream],
+	req: edge_core.EdgeRequest,
+	maxResponseBytes: I64,
+	traceparent: String,
+	forwardedProto: String,
+	timeoutMs: I64,
+	trustedProxies: List[String],
+) -> edge_core.EdgeResponse ! edge_core.EdgeError {
+	let effTimeout = if timeoutMs >= 50 { timeoutMs } else { 5000 }
+	let headStr = BuildUpstreamRequestHeadStr(req, addrStr, traceparent, forwardedProto, trustedProxies, true)
+	let headSlice = headStr.Bytes()
+	let bodySlice = req.body.AsSlice()
+
+	// 1. Try borrowing an idle keep-alive TCP connection from the bounded per-target pool.
+	if let .Ok(pooled0) = idleCh.TryRecv() {
+		var conn = pooled0
+		conn.SetReadTimeout(time.Duration.FromMillis(effTimeout))
+		conn.SetWriteTimeout(time.Duration.FromMillis(effTimeout))
+		if let .Ok(_) = WriteUpstreamRequestVectored(var conn, headSlice, bodySlice) {
+			match ReadFramedUpstreamResponse(var conn, req.method, maxResponseBytes) {
+				.Ok(pair) => {
+					if pair.1 {
+						match idleCh.TrySend(conn) {
+							.Ok => {}
+							_ => conn.Close()
+						}
+					} else {
+						conn.Close()
+					}
+					return .Ok(pair.0)
+				}
+				.Err(e) => {
+					conn.Close()
+					// If the server closed a stale idle keep-alive socket before sending headers,
+					// fall through transparently to a fresh dial; otherwise propagate real errors (e.g. timeout/413).
+					if !e.message.Contains("EOF before response headers") {
+						return .Err(e)
+					}
+				}
+			}
+		} else {
+			conn.Close()
+		}
+	}
+
+	// 2. Dial a fresh TCP connection with TCP_NODELAY + keep-alive enabled.
+	let addr = match net.SocketAddr.Parse(addrStr) {
+		.Some(a) => a
+		.None => return .Err(edge_core.EdgeError.New(.UpstreamError, "invalid upstream socket addr: " + addrStr))
+	}
+	let dialCfg = net.ConnectConfig{
+		timeout: time.Duration.FromMillis(effTimeout)
+		noDelay: true
+		keepAlive: true
+	}
+	var conn = match net.TcpStream.ConnectWith(addr, dialCfg) {
+		.Ok(s) => s
+		.Err(e) => return .Err(edge_core.EdgeError.New(.UpstreamError, "connect upstream failed: " + e.ToString()))
+	}
+	conn.SetReadTimeout(time.Duration.FromMillis(effTimeout))
+	conn.SetWriteTimeout(time.Duration.FromMillis(effTimeout))
+	if let .Err(e) = WriteUpstreamRequestVectored(var conn, headSlice, bodySlice) {
+		conn.Close()
+		return .Err(e)
+	}
+	match ReadFramedUpstreamResponse(var conn, req.method, maxResponseBytes) {
+		.Ok(pair) => {
+			if pair.1 {
+				match idleCh.TrySend(conn) {
+					.Ok => {}
+					_ => conn.Close()
+				}
+			} else {
+				conn.Close()
+			}
+			.Ok(pair.0)
+		}
+		.Err(e) => {
+			conn.Close()
+			.Err(e)
+		}
+	}
 }

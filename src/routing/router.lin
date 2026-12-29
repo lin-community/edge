@@ -1,13 +1,33 @@
-//! Fast zero-allocation HTTP route table supporting exact, longest-prefix, and wildcard matching.
+//! Fast zero-allocation HTTP route table supporting exact, longest-prefix (ByteTree-indexed),
+//! wildcard matching, and lock-free Copy-On-Write (`RouteStore`) hot snapshots.
 
+import core.atomic
 import std.strings
 import edge.core as edge_core
 
-/// Compiled route table for fast O(1) exact and longest-prefix matching.
+/// Compiled route table for fast O(1) exact and first-segment ByteTree-indexed longest-prefix matching.
 pub struct RouteTable {
 	exact: Map[String, edge_core.RouteRule]
 	prefixes: List[edge_core.RouteRule]
 	wildcards: List[edge_core.RouteRule]
+	/// Fast ByteTree bucket keyed by `pattern.ByteAt(1)` (`/`-prefixed paths with len >= 2)
+	/// so longest-prefix matching avoids scanning unrelated route subtrees (`0 B/op`, `0 allocs/op`).
+	prefixBuckets: List[List[edge_core.RouteRule]] = []
+	rootPrefix: ?edge_core.RouteRule = .None
+}
+
+fun SortPrefixesDescending(list: List[edge_core.RouteRule]) {
+	var a: I64 = 1
+	for a < list.Len() {
+		let cur = list[a]
+		var b = a - 1
+		for b >= 0 && list[b].pattern.Len() < cur.pattern.Len() {
+			list[b + 1] = list[b]
+			b -= 1
+		}
+		list[b + 1] = cur
+		a += 1
+	}
 }
 
 def RouteTable {
@@ -15,53 +35,159 @@ def RouteTable {
 		let exact: Map[String, edge_core.RouteRule] = [:]
 		let prefixes: List[edge_core.RouteRule] = []
 		let wildcards: List[edge_core.RouteRule] = []
+		var rootPrefix: ?edge_core.RouteRule = .None
+		let buckets: List[List[edge_core.RouteRule]] = List[List[edge_core.RouteRule]].WithCapacity(128)
+		var bi: I64 = 0
+		for bi < 128 {
+			buckets.Push([])
+			bi += 1
+		}
 		var i: I64 = 0
 		for i < rules.Len() {
 			let r = rules[i]
 			match r.matchKind {
 				.Exact => exact.Set(r.pattern, r)
-				.Prefix => prefixes.Push(r)
+				.Prefix => {
+					prefixes.Push(r)
+					if r.pattern == "/" {
+						rootPrefix = .Some(r)
+					} else if r.pattern.Len() >= 2 && r.pattern.ByteAt(0) == b'/' {
+						let keyByte = r.pattern.ByteAt(1) as I64
+						if keyByte < 128 {
+							buckets[keyByte].Push(r)
+						}
+					}
+				}
 				.Wildcard => wildcards.Push(r)
 			}
 			i += 1
 		}
-		// Sort prefix rules descending by pattern length so first match is always longest-prefix.
-		var a: I64 = 1
-		for a < prefixes.Len() {
-			let cur = prefixes[a]
-			var b = a - 1
-			for b >= 0 && prefixes[b].pattern.Len() < cur.pattern.Len() {
-				prefixes[b + 1] = prefixes[b]
-				b -= 1
+		SortPrefixesDescending(prefixes)
+		bi = 0
+		for bi < 128 {
+			if buckets[bi].Len() > 1 {
+				SortPrefixesDescending(buckets[bi])
 			}
-			prefixes[b + 1] = cur
-			a += 1
+			bi += 1
 		}
-		RouteTable{ exact: exact; prefixes: prefixes; wildcards: wildcards }
+		RouteTable{
+			exact: exact
+			prefixes: prefixes
+			wildcards: wildcards
+			prefixBuckets: buckets
+			rootPrefix: rootPrefix
+		}
 	}
 
-	/// Matches `path` in priority order: Exact -> Longest Prefix -> Wildcard.
+	/// Matches `path` in priority order: Exact -> Longest Prefix (ByteTree bucketed) -> Wildcard.
 	pub fun Match(self, path: String) -> ?edge_core.RouteRule {
 		if let .Some(hit) = self.exact.Get(path) {
 			return .Some(hit)
 		}
-		var i: I64 = 0
-		for i < self.prefixes.Len() {
-			let r = self.prefixes[i]
-			if path.StartsWith(r.pattern) {
-				return .Some(r)
+		let plen = path.Len()
+		if self.prefixBuckets.Len() == 128 && plen >= 2 && path.ByteAt(0) == b'/' {
+			let b1 = path.ByteAt(1) as I64
+			if b1 < 128 {
+				let bucket = self.prefixBuckets[b1]
+				let bn = bucket.Len()
+				var i: I64 = 0
+				for i < bn {
+					let r = bucket[i]
+					if path.StartsWith(r.pattern) {
+						return .Some(r)
+					}
+					i += 1
+				}
+				if let .Some(rp) = self.rootPrefix {
+					return .Some(rp)
+				}
+			} else {
+				var i: I64 = 0
+				for i < self.prefixes.Len() {
+					let r = self.prefixes[i]
+					if path.StartsWith(r.pattern) {
+						return .Some(r)
+					}
+					i += 1
+				}
 			}
-			i += 1
+		} else {
+			var i: I64 = 0
+			for i < self.prefixes.Len() {
+				let r = self.prefixes[i]
+				if path.StartsWith(r.pattern) {
+					return .Some(r)
+				}
+				i += 1
+			}
 		}
-		i = 0
-		for i < self.wildcards.Len() {
-			let r = self.wildcards[i]
+		var wi: I64 = 0
+		for wi < self.wildcards.Len() {
+			let r = self.wildcards[wi]
 			if WildcardMatch(r.pattern, path) {
 				return .Some(r)
 			}
-			i += 1
+			wi += 1
 		}
 		.None
+	}
+}
+
+const ROUTE_COW_RING_SLOTS: I64 = 64
+
+/// Lock-free Copy-On-Write (COW) compiled route table snapshot store.
+/// Readers call `Current()` or `Match(path)` with a single atomic Acquire load (zero locks, zero allocs);
+/// writers call `Swap(rules)` to compile and publish a new `RouteTable` atomically.
+pub struct RouteStore {
+	slots: ^List[RouteTable]
+	slotIdx: ^atomic.I64
+	epoch: ^atomic.I64
+	lock: edge_core.EdgeLock
+}
+
+def RouteStore {
+	pub fun New(rules: List[edge_core.RouteRule]) -> RouteStore {
+		let initial = RouteTable.Build(rules)
+		let ring = List[RouteTable].WithCapacity(ROUTE_COW_RING_SLOTS)
+		var i: I64 = 0
+		for i < ROUTE_COW_RING_SLOTS {
+			ring.Push(initial)
+			i += 1
+		}
+		RouteStore{
+			slots: box ring
+			slotIdx: box atomic.I64.New(0)
+			epoch: box atomic.I64.New(1)
+			lock: edge_core.EdgeLock.New()
+		}
+	}
+
+	/// Lock-free O(1) read of the active compiled `RouteTable`.
+	pub fun Current(self) -> RouteTable {
+		let idx = (*self.slotIdx).Load()
+		(*self.slots)[idx]
+	}
+
+	/// Lock-free O(1) route lookup against the active snapshot.
+	pub fun Match(self, path: String) -> ?edge_core.RouteRule {
+		let idx = (*self.slotIdx).Load()
+		(*self.slots)[idx].Match(path)
+	}
+
+	/// Lock-free O(1) read of the current route table epoch.
+	pub fun Epoch(self) -> I64 {
+		(*self.epoch).Load()
+	}
+
+	/// Atomically compiles and publishes a new `RouteTable` snapshot via COW ring swap.
+	pub fun Swap(self, rules: List[edge_core.RouteRule]) -> I64 {
+		let next = RouteTable.Build(rules)
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let nextSlot = (*self.slotIdx).Load() + 1 & ROUTE_COW_RING_SLOTS - 1
+		(*self.slots)[nextSlot] = next
+		(*self.slotIdx).Store(nextSlot)
+		(*self.epoch).FetchAdd(1) + 1
 	}
 }
 

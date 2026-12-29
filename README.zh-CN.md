@@ -2,7 +2,7 @@
 
 # edge
 
-**纯 Lin 一体化边缘代理（`v0.3.0`），深度集成 `smart-http` 高性能 L7 接入与压缩基数树路由核心、`quic` HTTP/3 与 `Alt-Svc`、原生 TLS 1.3（含双向 mTLS）与已实测验证的国密 GM/T 0024 SM2 双证书 TLCP 1.1、WebSocket/gRPC/流式反向代理、Nacos / etcd 动态上游发现、OpenTelemetry W3C 链路追踪、二级 CDN 与并发 Singleflight、`gzip` / `brotli` / `zstd` 内容协商、`lin-fn` 边缘函数、零 CDN `svg` / `icons` / `chart` / `loom-ui` 运维大盘与 Prometheus 指标。**
+**纯 Lin 一体化边缘代理（`v0.3.4`），深度集成 `smart-http 0.1.3` 高性能 L7 接入与压缩基数树路由核心、`quic` HTTP/3 与 `Alt-Svc`、原生 TLS 1.3（`tls 0.5.2`，含双向 mTLS）与已实测验证的国密 GM/T 0024 SM2 双证书 TLCP 1.1、无锁 COW `ConfigStore`/`RouteStore` 快照、HTTP/1.1 Keep-Alive 上游连接池 + 零拷贝 `WriteAllVectored`/`SpliceTo`、WebSocket/gRPC/流式反向代理、Nacos / etcd 动态上游发现、OpenTelemetry W3C 链路追踪、二级 CDN 与并发 Singleflight、`gzip` / `brotli` / `zstd` 内容协商、`lin-fn` 边缘函数、零 CDN `svg` / `icons` / `chart` / `loom-ui` 运维大盘与 Prometheus 指标。**
 
 - **100% 纯 Lin**：零 `unsafe`、零 FFI（`std.ffi` / `@Extern` / `@Link`）、零 JVM / Node / CGO 运行时依赖。
 - **可内嵌库 + 独立单二进制**：既可嵌入 `EdgeEngine` / `SmartEdgeServer` / `EdgeH3Server` / `EdgeTlsServer` / `EdgeTlcpServer` / `EdgeServer`，也可直接编译为独立单二进制 CLI（集成完整 `smart-http` + `quic` + `tlcp` + `svg`/`icons`/`chart` 栈 `--strip` 后 `6.1 MiB`）。
@@ -13,7 +13,7 @@
 
 ```toml
 [dependencies]
-edge = { pkg = "lin-community/edge", version = "0.3.0" }
+edge = { pkg = "lin-community/edge", version = "0.3.4" }
 ```
 
 ## 架构与分层目录结构（`src/` 无环 DAG）
@@ -135,29 +135,30 @@ pub fun Main() -> I64 {
 
 ## 基准测试与验证结果
 
-实测环境：`lin 0.22.0-dev` · `aarch64-macos`。
+实测环境：官方 `Lin 0.22.0-rc.1 --opt speed` · Apple M6（`aarch64-macos`）。
 
-### v0.3.0 验证矩阵与体积
+### 实机 HTTP 压测（`bench_http`，`0.3.3` 优化前 vs `0.3.4` 优化后 vs Go `httputil.ReverseProxy`）
 
-- **测试矩阵**：**`18/18` 全绿 ×4**（`--opt none` `4.14s` / `--opt size` `6.48s` / `--opt speed` `8.57s` / `--race` `9.47s`）
-- **静态检查**：`lin fmt --check .` 全绿；`lin check --deny-warnings` 在本机（含测试）、`x86_64-linux` 与 `cmd/edge` 均为 `0w`
-- **单二进制体积**：**`6.1 MiB`**（`cmd/edge --opt speed --strip`，集成完整 `smart-http` + `quic` + `tlcp` + `svg`/`icons`/`chart` 栈）
-- **实机回环端到端验证**：`smart-http` L7 接入（`maxKeepAliveRequests = 0`、RFC 9112 防走私、`RequestCtxPool` 显式清零、256 KiB 流式有界与 413 拒止、`SwitchableProtocol` 粘包热升级、`Hijack` WS 代理）、UDP `quic` HTTP/3 + `Alt-Svc`、国密 SM2 `tlcp` 双证书 GCM/CBC + mTLS 与零 CDN CSP Nonce 运维大盘
+| 场景（`bench_http`，3s） | 优化前（`0.3.3`） | 优化后（`0.3.4`） | 提升 / 对比 |
+|---|---:|---:|---|
+| `/healthz` L7 分发（`4t × 64c`） | 121,280 RPS (p99 2,291 µs) | **161,181 RPS (p99 948 µs, 0 err)** | **+32.9% RPS / p99 降低 2.4×** |
+| `/api/cached` CDN 缓存命中（`4t × 64c`） | 74,124 RPS (p50 597 µs) | **95,071 RPS (p50 492 µs, 0 err)** | **+28.3% RPS**（零分配 `RequestCtx` 直返） |
+| `/api/live` 无缓存反向代理（`4t × 32c`） | 15,235 RPS (p50 1,966 µs) | **55,437 RPS (p50 456 µs, 0 err)** | 相对 `0.3.3` **3.64×** / **超越 Go `httputil.ReverseProxy`（`25,195 RPS`）2.20×** |
 
-### 微基准测试（`lin bench --samples 3 --time 150ms`，v0.3.0）
+### 微基准测试（`lin bench --samples 3 --time 150ms`，`0.3.3` -> `0.3.4`）
 
-| 基准项 | 中位数 | 均值 | 吞吐 | 单次分配 |
-| :--- | :---: | :---: | :---: | :---: |
-| `BenchParseHttp1AntiSmuggling` | `4.4 us` | `4.6 us` | `32.9 MB/s` | `811 B` / `12 allocs` |
-| `BenchRouteMatch` | `70.4 ns` | `71.8 ns` | — | `0 B` / `0 allocs` |
-| `BenchCdnCacheHit4KB` | `513.0 ns` | `523.4 ns` | `7.44 GB/s` | `0 B` / `0 allocs` |
-| `BenchCompressGzip4KB` | `70.5 us` | `76.1 us` | `55.4 MB/s` | `110.2 KB` / `30 allocs` |
-| `BenchCompressBrotli4KB` | `307.2 us` | `314.2 us` | `12.7 MB/s` | `200.6 KB` / `117 allocs` |
-| `BenchCompressZstd4KB` | `60.5 us` | `64.9 us` | `64.6 MB/s` | `120.0 KB` / `54 allocs` |
-| `BenchLinFnInvoke` | `2.3 us` | `2.4 us` | — | `721 B` / `7 allocs` |
-| `BenchSmartHttpRadixDispatch` | `13.8 us` | `13.9 us` | — | `4.9 KB` / `59 allocs` |
-| `BenchH3EdgeTranslation` | `12.2 us` | `12.2 us` | — | `5.4 KB` / `64 allocs` |
-| `BenchRenderZeroCdnDashboard` | `346.8 us` | `349.0 us` | — | `148.8 KB` / `1409 allocs` |
+| 基准项 | 优化前（`0.3.3`） | 优化后（`0.3.4`） | 单次分配（`0.3.4`） |
+| :--- | :---: | :---: | :---: |
+| `BenchSmartHttpRadixDispatch` | `13.1 us`（`59 allocs`） | **`681.2 ns`**（**19.2×**） | **`0 B` / `0 allocs`** |
+| `BenchCdnCacheHit4KB` | `274.2 ns`（`13.91 GB/s`） | **`273.1 ns`**（`13.97 GB/s`） | `0 B` / `0 allocs` |
+| `BenchCompressGzip4KB` | `56.4 us`（`69.3 MB/s`） | **`33.0 us`**（`118.4 MB/s`，**1.71×**） | `38.6 KB` / `26 allocs` |
+| `BenchCompressBrotli4KB` | `252.9 us`（`15.4 MB/s`） | **`83.5 us`**（`46.8 MB/s`，**3.03×**） | `143.4 KB` / `118 allocs` |
+| `BenchCompressZstd4KB` | `43.3 us`（`90.1 MB/s`） | **`45.1 us`**（`86.6 MB/s`） | `545.4 KB` / `62 allocs` |
+| `BenchParseHttp1AntiSmuggling` | `3.3 us`（`43.5 MB/s`） | **`3.2 us`**（`44.3 MB/s`） | `819 B` / `12 allocs` |
+| `BenchRouteMatch` | `59.8 ns` | **`74.9 ns`**（ByteTree 分桶） | `0 B` / `0 allocs` |
+| `BenchLinFnInvoke` | `1.7 us` | **`1.6 us`** | `721 B` / `7 allocs` |
+| `BenchH3EdgeTranslation` | `12.9 us` | **`11.7 us`** | `5.9 KB` / `72 allocs` |
+| `BenchRenderZeroCdnDashboard` | `350.5 us` | **`328.0 us`** | `148.8 KB` / `1409 allocs` |
 
 ## 许可证
 

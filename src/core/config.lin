@@ -1,6 +1,7 @@
 //! Declarative `edge.toml` configuration parser (powered by `lin-community/toml`)
 //! and thread-safe atomic runtime hot-reload store (`ConfigStore`).
 
+import core.atomic
 import std.strings
 import toml
 
@@ -288,46 +289,56 @@ pub fun ParseEdgeConfigToml(src: String) -> EdgeConfig ! EdgeError {
 	.Ok(cfg)
 }
 
-struct ConfigStoreState {
-	current: EdgeConfig
-	epoch: I64
-}
+const COW_RING_SLOTS: I64 = 64
 
-/// Thread-safe atomic configuration store supporting validated hot reload.
+/// Thread-safe lock-free Copy-On-Write (COW) configuration store supporting validated hot reload.
+/// Readers load the active snapshot with a single atomic Acquire load (zero locks, zero allocations);
+/// writers serialize via `lock`, publish into the next ring slot, and flip `slotIdx` atomically.
 pub struct ConfigStore {
-	state: ^ConfigStoreState
+	slots: ^List[EdgeConfig]
+	slotIdx: ^atomic.I64
+	epoch: ^atomic.I64
 	lock: EdgeLock
 }
 
 def ConfigStore {
 	pub fun New(initial: EdgeConfig) -> ConfigStore ! EdgeError {
 		try initial.Validate()
+		let ring = List[EdgeConfig].WithCapacity(COW_RING_SLOTS)
+		var i: I64 = 0
+		for i < COW_RING_SLOTS {
+			ring.Push(initial)
+			i += 1
+		}
 		.Ok(ConfigStore{
-			state: box ConfigStoreState{ current: initial; epoch: 1 }
+			slots: box ring
+			slotIdx: box atomic.I64.New(0)
+			epoch: box atomic.I64.New(1)
 			lock: EdgeLock.New()
 		})
 	}
 
+	/// Lock-free O(1) read of the active `EdgeConfig` snapshot.
 	pub fun Current(self) -> EdgeConfig {
-		self.lock.Lock()
-		defer self.lock.Unlock()
-		(*self.state).current
+		let idx = (*self.slotIdx).Load()
+		(*self.slots)[idx]
 	}
 
+	/// Lock-free O(1) read of the current configuration epoch.
 	pub fun Epoch(self) -> I64 {
-		self.lock.Lock()
-		defer self.lock.Unlock()
-		(*self.state).epoch
+		(*self.epoch).Load()
 	}
 
-	/// Atomically parses, validates, and swaps in a new `EdgeConfig` from TOML text.
+	/// Atomically parses, validates, and publishes a new `EdgeConfig` from TOML text via COW swap.
 	/// On error, the active configuration remains completely untouched.
 	pub fun ReloadToml(self, tomlSrc: String) -> I64 ! EdgeError {
 		let next = try ParseEdgeConfigToml(tomlSrc)
 		self.lock.Lock()
 		defer self.lock.Unlock()
-		(*self.state).current = next
-		(*self.state).epoch += 1
-		.Ok((*self.state).epoch)
+		let nextSlot = (*self.slotIdx).Load() + 1 & COW_RING_SLOTS - 1
+		(*self.slots)[nextSlot] = next
+		(*self.slotIdx).Store(nextSlot)
+		let nextEpoch = (*self.epoch).FetchAdd(1) + 1
+		.Ok(nextEpoch)
 	}
 }

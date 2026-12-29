@@ -353,3 +353,192 @@ fun TestEdgeSmartHttpSendFileRangeAndTraversalGuards(t: ^testing.Test) {
 	t.Assert(h5.Contains("HTTP/1.1 200 OK"))
 	t.Assert(String.FromBytes(b5.AsSlice()).Contains(#""status":"ok""#))
 }
+
+@Test
+@When(BuildTarget.HAS_THREADS)
+fun TestEdgeCowConfigAndRouteStoreConcurrentRace(t: ^testing.Test) {
+	let baseCfg = EdgeConfig.Default()
+	let store = t.AssertOk(ConfigStore.New(baseCfg))
+	let rstore = RouteStore.New([
+		RouteRule{
+			matchKind: .Exact
+			pattern: "/healthz"
+			target: .Static
+			cacheTtlSec: 0
+		},
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/api/v1/"
+			target: .Upstream("v1")
+			cacheTtlSec: 10
+		},
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/api/"
+			target: .Upstream("root")
+			cacheTtlSec: 5
+		},
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/"
+			target: .Static
+			cacheTtlSec: 1
+		},
+	])
+
+	// Verify ByteTree bucketed longest-prefix priority.
+	match rstore.Match("/api/v1/items") {
+		.Some(r) => t.Equal(r.pattern, "/api/v1/")
+		.None => t.Fail("expected /api/v1/ longest-prefix match")
+	}
+	match rstore.Match("/other") {
+		.Some(r) => t.Equal(r.pattern, "/")
+		.None => t.Fail("expected / root prefix fallback")
+	}
+
+	// Concurrent lock-free readers + COW writer reloads under --race.
+	let doneCh = Channel[Bool].New(5)
+	var ri: I64 = 0
+	for ri < 4 {
+		_ = spawn {
+			var k: I64 = 0
+			var ok = true
+			for k < 200 {
+				let c = store.Current()
+				if c.maxBodyBytes <= 0 {
+					ok = false
+				}
+				if rstore.Match("/api/v1/test").IsNone() {
+					ok = false
+				}
+				k += 1
+			}
+			_ = doneCh.TrySend(ok)
+		}
+		ri += 1
+	}
+	_ = spawn {
+		var w: I64 = 0
+		var ok = true
+		for w < 10 {
+			let toml = #"[server]\#nlisten = "127.0.0.1:0"\#n[security]\#nmax_body_bytes = "# +
+				(1048576 + w * 1024).ToString() + "\n"
+			if store.ReloadToml(toml).IsErr() {
+				ok = false
+			}
+			_ = rstore.Swap([
+				RouteRule{
+					matchKind: .Prefix
+					pattern: "/api/v1/"
+					target: .Upstream("v1")
+					cacheTtlSec: 10 + w
+				},
+				RouteRule{
+					matchKind: .Prefix
+					pattern: "/"
+					target: .Static
+					cacheTtlSec: 1
+				},
+			])
+			w += 1
+		}
+		_ = doneCh.TrySend(ok)
+	}
+	var ci: I64 = 0
+	for ci < 5 {
+		t.Assert(<-doneCh ?? false, "concurrent COW reader/writer failed")
+		ci += 1
+	}
+	t.Equal(store.Epoch(), 11)
+	t.Equal(rstore.Epoch(), 11)
+}
+
+@Test
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun TestEdgeUpstreamKeepAlivePoolReuseAndVectoredPost(t: ^testing.Test) {
+	// Keep-alive upstream server counting total TCP connections accepted vs total requests served.
+	let upLn = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	defer {
+		var l = upLn
+		l.Close()
+	}
+	let upPort = upLn.Port() as I64
+	let acceptedCh = Channel[I64].New(1)
+	let upTask = spawn {
+		match upLn.Accept() {
+			.Ok(s0) => {
+				var s = s0
+				defer s.Close()
+				s.SetReadTimeout(time.Duration.FromMillis(5000))
+				s.SetWriteTimeout(time.Duration.FromMillis(5000))
+				var served: I64 = 0
+				let rx = List[U8].WithCapacity(4096)
+				for served < 4 {
+					let got = match s.Read(rx, 4096) {
+						.Ok(n) => n
+						.Err(_) => 0
+					}
+					if got <= 0 {
+						break
+					}
+					let parsed = match ParseHttp1Request(rx.AsSlice(), DEFAULT_MAX_BODY_BYTES, "127.0.0.1") {
+						.Ok(.Some(p)) => p
+						_ => continue
+					}
+					let rem = rx.Len() - parsed.consumedBytes
+					if rem <= 0 {
+						rx.Clear()
+					} else {
+						let tail = List[U8].WithCapacity(rem)
+						tail.AppendSlice(rx.AsSlice()[parsed.consumedBytes..rx.Len()])
+						rx.Clear()
+						rx.AppendSlice(tail.AsSlice())
+					}
+					served += 1
+					let body = "ok-" + served.ToString() + ":" + String.FromBytes(parsed.request.body.AsSlice())
+					let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: keep-alive\r\nContent-Length: " +
+						body.Len().ToString() + "\r\n\r\n" + body
+					if !WriteAllTcpTest(var s, resp.Bytes()) {
+						break
+					}
+				}
+				_ = acceptedCh.TrySend(served)
+			}
+			.Err(_) => {
+				_ = acceptedCh.TrySend(0)
+			}
+		}
+	}
+
+	let pool = t.AssertOk(UpstreamPool.New(
+		UpstreamPoolConfig{
+			name: "ka-pool"
+			policy: .WeightedRoundRobin
+			targets: [UpstreamTarget{ host: "127.0.0.1"; port: upPort; weight: 1 }]
+		},
+		true,
+		5,
+		5000,
+	))
+
+	// Send 4 sequential requests (including POST with body via WriteAllVectored) — ALL 4 reuse the single TCP socket!
+	var i: I64 = 1
+	for i <= 4 {
+		let req = EdgeRequest.Simple(if i % 2 == 0 { "POST" } else { "GET" }, "/ka/" + i.ToString())
+		if i % 2 == 0 {
+			req.body.AppendSlice(("body-" + i.ToString()).Bytes())
+		}
+		let resp = t.AssertOk(ForwardToUpstreamPool(pool, req, DEFAULT_MAX_BODY_BYTES))
+		t.Equal(resp.status, 200)
+		let expected = if i % 2 == 0 {
+			"ok-" + i.ToString() + ":body-" + i.ToString()
+		} else {
+			"ok-" + i.ToString() + ":"
+		}
+		t.Equal(String.FromBytes(resp.body.AsSlice()), expected)
+		i += 1
+	}
+	let servedOnOneConn = <-acceptedCh ?? 0
+	_ = upTask.Join()
+	t.Equal(servedOnOneConn, 4, "all 4 proxied requests must reuse a single pooled keep-alive TCP connection")
+}

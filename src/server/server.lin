@@ -33,6 +33,8 @@ pub struct EdgeEngine {
 	pub metrics: edge_ops.EdgeMetrics
 	pub tracer: edge_ops.EdgeTracer
 	pub wsLimits: edge_proxy.WebSocketProxyLimits
+	/// Lock-free Copy-On-Write compiled route snapshot store supporting zero-lock hot reloads.
+	routeStore: ?edge_routing.RouteStore = .None
 }
 
 def EdgeEngine {
@@ -40,7 +42,8 @@ def EdgeEngine {
 	pub fun New(cfg: edge_core.EdgeConfig) -> EdgeEngine ! edge_core.EdgeError {
 		try cfg.Validate()
 		let store = try edge_core.ConfigStore.New(cfg)
-		let rt = edge_routing.RouteTable.Build(cfg.routes)
+		let rtStore = edge_routing.RouteStore.New(cfg.routes)
+		let rt = rtStore.Current()
 		let pools: Map[String, edge_routing.UpstreamPool] = [:]
 		var i: I64 = 0
 		for i < cfg.upstreams.Len() {
@@ -90,12 +93,29 @@ def EdgeEngine {
 			metrics: metrics
 			tracer: tracer
 			wsLimits: wsLimits
+			routeStore: .Some(rtStore)
 		})
+	}
+
+	/// Returns the active compiled `RouteTable` via lock-free COW snapshot load.
+	pub fun ActiveRoutes(self) -> edge_routing.RouteTable {
+		match self.routeStore {
+			.Some(rs) => rs.Current()
+			.None => self.routes
+		}
+	}
+
+	/// Atomically compiles and hot-swaps the active routing table without blocking in-flight requests.
+	pub fun ReloadRoutes(self, rules: List[edge_core.RouteRule]) -> I64 {
+		match self.routeStore {
+			.Some(rs) => rs.Swap(rules)
+			.None => 0
+		}
 	}
 
 	/// Resolves the upstream pool (name, pool, routePattern) if `path` matches an `.Upstream` route.
 	pub fun ResolveUpstreamRoute(self, path: String) -> ?struct(String, edge_routing.UpstreamPool, String) {
-		if let .Some(rule) = self.routes.Match(path) {
+		if let .Some(rule) = self.ActiveRoutes().Match(path) {
 			match rule.target {
 				.Upstream(poolName) => if let .Some(pool) = self.pools.Get(poolName) {
 					return .Some(.(poolName, pool, rule.pattern))
@@ -117,16 +137,26 @@ def EdgeEngine {
 		let cfg = self.configStore.Current()
 		self.metrics.requestsTotal.Inc()
 
-		// Determine low-cardinality route label upfront for OpenTelemetry span naming.
-		var routeLabel = "/*"
-		if req.path == "/healthz" || req.path == "/metrics" || req.path == "/_edge/dashboard" {
-			routeLabel = req.path
-		} else if req.path.StartsWith("/.well-known/acme-challenge/") {
-			routeLabel = "/.well-known/acme-challenge/:token"
-		} else if req.path.StartsWith("/fn/") {
-			routeLabel = "/fn/:name"
-		} else if let .Some(rule) = self.routes.Match(req.path) {
-			routeLabel = rule.pattern
+		// Determine low-cardinality route label upfront (single lock-free COW route lookup).
+		let isBuiltInPath = req.path == "/healthz" || req.path == "/metrics" || req.path == "/_edge/dashboard"
+		let isAcmePath = !isBuiltInPath && req.path.StartsWith("/.well-known/acme-challenge/")
+		let isFnPath = !isBuiltInPath && !isAcmePath && req.path.StartsWith("/fn/")
+		let matchedRuleOpt: ?edge_core.RouteRule = if isBuiltInPath || isAcmePath || isFnPath {
+			.None
+		} else {
+			self.ActiveRoutes().Match(req.path)
+		}
+		let routeLabel = if isBuiltInPath {
+			req.path
+		} else if isAcmePath {
+			"/.well-known/acme-challenge/:token"
+		} else if isFnPath {
+			"/fn/:name"
+		} else {
+			match matchedRuleOpt {
+				.Some(rule) => rule.pattern
+				.None => "/*"
+			}
 		}
 		let effProto = if edge_proxy.IsGrpcRequest(req) {
 			"grpc"
@@ -243,10 +273,9 @@ def EdgeEngine {
 			return out
 		}
 
-		// 4. Route table dispatch (Exact -> Longest Prefix -> Wildcard).
+		// 4. Route table dispatch (reusing the single lock-free COW route lookup above).
 		let isGrpc = edge_proxy.IsGrpcRequest(req)
-		let ruleOpt = self.routes.Match(req.path)
-		let resp = match ruleOpt {
+		let resp = match matchedRuleOpt {
 			.Some(rule) => {
 				match rule.target {
 					.Static => self.ServeStatic(req, cfg, rule.cacheTtlSec)
@@ -641,6 +670,7 @@ def EdgeServer {
 fun HandleTcpConnectionWithStop(engine: EdgeEngine, stream0: net.TcpStream, stopped: ^atomic.Bool) {
 	var stream = stream0
 	defer stream.Close()
+	_ = stream.SetNoDelay(true)
 	stream.SetReadTimeout(time.Duration.FromMillis(10000))
 	stream.SetWriteTimeout(time.Duration.FromMillis(10000))
 

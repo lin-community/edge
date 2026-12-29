@@ -43,7 +43,7 @@ def FnContext {
 }
 
 /// Edge function handler signature.
-pub type EdgeFnHandler = (FnContext) -> edge_core.EdgeResponse ! edge_core.EdgeError
+pub alias EdgeFnHandler = (FnContext) -> edge_core.EdgeResponse ! edge_core.EdgeError
 
 /// Per-function telemetry snapshot.
 pub struct FnStats {

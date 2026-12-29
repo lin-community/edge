@@ -53,8 +53,8 @@ pub fun BuildEdgeHttpServerConfig(cfg: edge_core.EdgeConfig) -> smart_http.HttpS
 	var sc = smart_http.HttpServerConfig.Default()
 	sc.limits = BuildEdgeHttpLimits(cfg)
 	sc.maxKeepAliveRequests = cfg.maxKeepAliveRequests
-	sc.serverHeader = "edge/0.3"
-	sc.ctxPoolCap = 256
+	sc.serverHeader = "edge/0.3.4"
+	sc.ctxPoolCap = 512
 	sc.noDelay = true
 	sc
 }
@@ -67,7 +67,10 @@ pub fun RequestCtxToEdgeRequest(ctx: smart_http.RequestCtx) -> edge_core.EdgeReq
 	var i: I64 = 0
 	for i < rawHdrs.Len() {
 		let h = rawHdrs[i]
-		let lk = h.name.ToAsciiLower()
+		let lk = match edge_core.MatchKnownLowerHeader(h.name.Bytes()) {
+			.Some(k) => k
+			.None => h.name.ToAsciiLower()
+		}
 		if lk != "x-tls-client-cn" {
 			if headers.Has(lk) {
 				headers.Set(lk, headers.GetOr(lk, "") + ", " + h.value)
@@ -207,7 +210,7 @@ fun ShouldServeStaticZeroCopy(engine: EdgeEngine, cfg: edge_core.EdgeConfig, pat
 	if cfg.staticDir.Len() == 0 || IsBuiltInControlPath(path) {
 		return false
 	}
-	match engine.routes.Match(path) {
+	match engine.ActiveRoutes().Match(path) {
 		.Some(rule) => match rule.target {
 			.Static => true
 			_ => false
@@ -243,12 +246,108 @@ fun ConvertEdgePatternToRadix(rule: edge_core.RouteRule) -> ?String {
 	}
 }
 
+/// Zero-alloc direct CDN Cache HIT fast path on `smart_http.RequestCtx`:
+/// avoids allocating `EdgeRequest`/`EdgeResponse` header maps and copying cached payload bytes
+/// when serving clean `GET` cache hits without distributed `traceparent`, `Range`, `If-None-Match`,
+/// or `Accept-Encoding` recompression.
+fun TryServeCachedUpstreamFast(
+	eng: EdgeEngine,
+	cfgNow: edge_core.EdgeConfig,
+	effProto: String,
+	var ctx: smart_http.RequestCtx,
+) -> Bool {
+	if ctx.Method() != .Get {
+		return false
+	}
+	if ctx.Header("traceparent").IsSome() || ctx.Header("Range").IsSome() || ctx.Header("If-None-Match").IsSome() {
+		return false
+	}
+	if let .Some(cc) = ctx.Header("Cache-Control") {
+		if edge_cache.ParseCacheControlTtl(cc, 1) < 0 {
+			return false
+		}
+	}
+	let rule = match eng.ActiveRoutes().Match(ctx.Path()) {
+		.Some(r) => r
+		.None => return false
+	}
+	if rule.cacheTtlSec <= 0 {
+		return false
+	}
+	let poolName = match rule.target {
+		.Upstream(p) => p
+		_ => return false
+	}
+	let rawTarget = if ctx.RawTarget().Len() > 0 {
+		ctx.RawTarget()
+	} else {
+		ctx.Path()
+	}
+	let cacheKey = "up:" + poolName + ":" + rawTarget
+	let hit = match eng.cache.Get(cacheKey, edge_cache.NowMillis()) {
+		.Some(e) => e
+		.None => return false
+	}
+	// If payload is large enough to compress and client requested compression, delegate to full pipeline.
+	if hit.body.Len() >= cfgNow.compressMinBytes {
+		if let .Some(ae) = ctx.Header("Accept-Encoding") {
+			if ae.Len() > 0 && !edge_cache.IsAlreadyCompressedMime(hit.contentType) {
+				return false
+			}
+		}
+	}
+	eng.metrics.requestsTotal.Inc()
+	let peerIp = ExtractPeerIp(ctx.RemoteAddr())
+	if !eng.limiter.AllowAt(peerIp, resilience.MonotonicNowMs()) {
+		eng.metrics.blockedTotal.Inc()
+		ctx.SetHeader("Retry-After", "1")
+		ctx.Json(429, #"{"error":"rate limit exceeded"}"#)
+		return true
+	}
+	eng.metrics.cacheHitsTotal.Inc()
+	ctx.SetStatus(hit.status)
+	if hit.contentType.Len() > 0 {
+		ctx.SetHeader("Content-Type", hit.contentType)
+	}
+	ctx.SetHeader("X-Content-Type-Options", "nosniff")
+	ctx.SetHeader("ETag", hit.etag)
+	ctx.SetHeader("X-Cache", "HIT")
+	ctx.SetHeader("Accept-Ranges", "bytes")
+	if cfgNow.h3AltSvc.Len() > 0 && effProto != "h3" {
+		ctx.SetHeader("Alt-Svc", cfgNow.h3AltSvc)
+	}
+	if hit.body.Len() > 0 && hit.status != 204 && hit.status != 304 {
+		ctx.WriteBytes(hit.body.AsSlice())
+	}
+	true
+}
+
 /// Builds a compiled zero-alloc `smart_http.RadixRouter` covering `edge` control-plane
 /// endpoints (`/healthz`, `/metrics`, `/_edge/dashboard`, `/fn/:name`, `/.well-known/acme-challenge/:token`),
 /// configured exact/prefix routes, and a full `EdgeEngine` fallback dispatcher.
 pub fun BuildEdgeRadixRouter(engine: EdgeEngine, protocol: String) -> smart_http.RadixRouter {
 	let eng = engine
 	let proto = protocol
+	let healthzHandler: smart_http.HttpHandlerFn = (var ctx: smart_http.RequestCtx) => {
+		if ctx.Header("traceparent").IsSome() {
+			let effProto = if ctx.IsTls() && proto == "http/1.1" {
+				"https"
+			} else {
+				proto
+			}
+			let req = RequestCtxToEdgeRequest(ctx)
+			let resp = eng.HandleRequestWithProto(req, effProto)
+			WriteEdgeResponseToCtx(var ctx, resp)
+			return
+		}
+		eng.metrics.requestsTotal.Inc()
+		let cfgNow = eng.configStore.Current()
+		ctx.SetHeader("X-Content-Type-Options", "nosniff")
+		if cfgNow.h3AltSvc.Len() > 0 && proto != "h3" {
+			ctx.SetHeader("Alt-Svc", cfgNow.h3AltSvc)
+		}
+		ctx.Json(200, #"{"status":"ok","service":"edge"}"#)
+	}
 	let dispatch: smart_http.HttpHandlerFn = (var ctx: smart_http.RequestCtx) => {
 		let cfgNow = eng.configStore.Current()
 		let reqPath = ctx.Path()
@@ -256,6 +355,9 @@ pub fun BuildEdgeRadixRouter(engine: EdgeEngine, protocol: String) -> smart_http
 			"https"
 		} else {
 			proto
+		}
+		if TryServeCachedUpstreamFast(eng, cfgNow, effProto, var ctx) {
+			return
 		}
 		if ShouldServeStaticZeroCopy(eng, cfgNow, reqPath) {
 			eng.metrics.requestsTotal.Inc()
@@ -299,7 +401,7 @@ pub fun BuildEdgeRadixRouter(engine: EdgeEngine, protocol: String) -> smart_http
 		WriteEdgeResponseToCtx(var ctx, resp)
 	}
 	var router = smart_http.RadixRouter.New()
-	_ = router.Any("/healthz", dispatch)
+	_ = router.Any("/healthz", healthzHandler)
 	_ = router.Any("/metrics", dispatch)
 	_ = router.Any("/_edge/dashboard", dispatch)
 	_ = router.Any("/fn/:name", dispatch)
@@ -547,7 +649,7 @@ def SmartEdgeServer {
 							return
 						}
 						if st.streamed {
-							var req = RequestCtxToEdgeRequest(ctx)
+							let req = RequestCtxToEdgeRequest(ctx)
 							req.headers.Set("x-edge-stream", "true")
 							req.headers.Set("x-edge-stream-bytes", st.totalBytes.ToString())
 							let resp = eng.HandleRequestWithProto(req, "http/1.1")
@@ -556,7 +658,7 @@ def SmartEdgeServer {
 							WriteEdgeResponseToCtx(var ctx, resp)
 							return
 						}
-						var req = RequestCtxToEdgeRequest(ctx)
+						let req = RequestCtxToEdgeRequest(ctx)
 						if st.smallBuf.Len() > 0 {
 							req.body.AppendSlice(st.smallBuf.AsSlice())
 						}

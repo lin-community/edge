@@ -2,7 +2,7 @@ English | [简体中文](README.zh-CN.md)
 
 # edge
 
-**Pure-Lin all-in-one edge proxy (`v0.3.0`) powered by `smart-http` L7 ingress & compressed radix router, `quic` HTTP/3 + `Alt-Svc`, native TLS 1.3 (+ optional mTLS) & verified GM/T 0024 SM2 dual-certificate TLCP 1.1 termination, WebSocket/gRPC/streaming proxy, dynamic Nacos/etcd upstream discovery, OpenTelemetry W3C tracing, 2-tier CDN with Singleflight, `gzip` / `brotli` / `zstd` negotiation, `lin-fn` serverless runtime, zero-CDN `svg` / `icons` / `chart` / `loom-ui` ops dashboard, and Prometheus metrics.**
+**Pure-Lin all-in-one edge proxy (`v0.3.4`) powered by `smart-http 0.1.3` L7 ingress & compressed radix router, `quic` HTTP/3 + `Alt-Svc`, native TLS 1.3 (`tls 0.5.2`, + optional mTLS) & verified GM/T 0024 SM2 dual-certificate TLCP 1.1 termination, lock-free COW `ConfigStore`/`RouteStore` snapshots, pooled HTTP/1.1 Keep-Alive + zero-copy `WriteAllVectored` / `SpliceTo` L4/L7 proxy, WebSocket/gRPC/streaming proxy, Nacos/etcd discovery, OpenTelemetry tracing, 2-tier CDN with Singleflight, `gzip` / `brotli` / `zstd` negotiation, `lin-fn` serverless runtime, zero-CDN `svg` / `icons` / `chart` / `loom-ui` ops dashboard, and Prometheus metrics.**
 
 - **100% Pure Lin**: Zero `unsafe`, zero FFI (`std.ffi` / `@Extern` / `@Link`), zero JVM/Node/CGO runtime dependencies.
 - **Embeddable Library + Standalone Single Binary**: Embed `edge.EdgeEngine` / `SmartEdgeServer` / `EdgeH3Server` / `EdgeTlsServer` / `EdgeTlcpServer` / `EdgeServer` in any Lin application, or run the `edge` CLI binary directly (`6.1 MiB` stripped with full `smart-http` + `quic` + `tlcp` + `svg`/`icons`/`chart` stack).
@@ -13,7 +13,7 @@ Requires **Lin `>=0.22.0`**.
 
 ```toml
 [dependencies]
-edge = { pkg = "lin-community/edge", version = "0.3.0" }
+edge = { pkg = "lin-community/edge", version = "0.3.4" }
 ```
 
 ## Architecture & Directory Layout (`src/` Acyclic DAG)
@@ -135,29 +135,30 @@ pub fun Main() -> I64 {
 
 ## Benchmarks & Verification
 
-Measured with `lin 0.22.0-dev` on `aarch64-macos`.
+Measured with official `Lin 0.22.0-rc.1 --opt speed` on Apple M6 (`aarch64-macos`).
 
-### v0.3.0 Verification & Footprint
+### Live HTTP Throughput (`bench_http`, Before `0.3.3` vs After `0.3.4` vs Go `httputil.ReverseProxy`)
 
-- **Tests**: **`18/18` passed ×4** (`--opt none` `4.14s` / `--opt size` `6.48s` / `--opt speed` `8.57s` / `--race` `9.47s`)
-- **Static Checks**: `lin fmt --check .` clean; `lin check --deny-warnings` `0w` across native (`--include-tests`), `x86_64-linux`, and `cmd/edge`
-- **Binary Size**: **`6.1 MiB`** (`cmd/edge --opt speed --strip`, full `smart-http` + `quic` + `tlcp` + `svg`/`icons`/`chart` stack)
-- **Live Loopback E2E Verified**: `smart-http` L7 ingress (`maxKeepAliveRequests = 0`, RFC 9112 smuggling rejection, `RequestCtxPool` zeroization, streaming 256 KiB O(chunk) + 413 cap, `SwitchableProtocol` sticky-frame upgrade, `Hijack` WS proxy), UDP `quic` HTTP/3 + `Alt-Svc`, SM2 `tlcp` dual-cert GCM/CBC + mTLS, and zero-CDN CSP-nonced dashboard
+| Workload (`bench_http`, 3s) | Before (`0.3.3`) | After (`0.3.4`) | Speedup / Reference |
+|---|---:|---:|---|
+| `/healthz` L7 Dispatch (`4t × 64c`) | 121,280 RPS (p99 2,291 µs) | **161,181 RPS (p99 948 µs, 0 err)** | **+32.9% RPS / 2.4× tighter p99** |
+| `/api/cached` CDN Cache HIT (`4t × 64c`) | 74,124 RPS (p50 597 µs) | **95,071 RPS (p50 492 µs, 0 err)** | **+28.3% RPS** (zero-alloc ctx HIT path) |
+| `/api/live` Uncached Reverse Proxy (`4t × 32c`) | 15,235 RPS (p50 1,966 µs) | **55,437 RPS (p50 456 µs, 0 err)** | **3.64×** vs `0.3.3` / **2.20× faster than Go `httputil.ReverseProxy`** (`25,195 RPS`, 30 err) |
 
-### Microbenchmarks (`lin bench --samples 3 --time 150ms`, v0.3.0)
+### Microbenchmarks (`lin bench --samples 3 --time 150ms`, `0.3.3` -> `0.3.4`)
 
-| Benchmark | Median | Mean | Throughput | Alloc / Op |
-| :--- | :---: | :---: | :---: | :---: |
-| `BenchParseHttp1AntiSmuggling` | `4.4 us` | `4.6 us` | `32.9 MB/s` | `811 B` / `12 allocs` |
-| `BenchRouteMatch` | `70.4 ns` | `71.8 ns` | — | `0 B` / `0 allocs` |
-| `BenchCdnCacheHit4KB` | `513.0 ns` | `523.4 ns` | `7.44 GB/s` | `0 B` / `0 allocs` |
-| `BenchCompressGzip4KB` | `70.5 us` | `76.1 us` | `55.4 MB/s` | `110.2 KB` / `30 allocs` |
-| `BenchCompressBrotli4KB` | `307.2 us` | `314.2 us` | `12.7 MB/s` | `200.6 KB` / `117 allocs` |
-| `BenchCompressZstd4KB` | `60.5 us` | `64.9 us` | `64.6 MB/s` | `120.0 KB` / `54 allocs` |
-| `BenchLinFnInvoke` | `2.3 us` | `2.4 us` | — | `721 B` / `7 allocs` |
-| `BenchSmartHttpRadixDispatch` | `13.8 us` | `13.9 us` | — | `4.9 KB` / `59 allocs` |
-| `BenchH3EdgeTranslation` | `12.2 us` | `12.2 us` | — | `5.4 KB` / `64 allocs` |
-| `BenchRenderZeroCdnDashboard` | `346.8 us` | `349.0 us` | — | `148.8 KB` / `1409 allocs` |
+| Benchmark | Before (`0.3.3`) | After (`0.3.4`) | Alloc / Op (`0.3.4`) |
+| :--- | :---: | :---: | :---: |
+| `BenchSmartHttpRadixDispatch` | `13.1 us` (`59 allocs`) | **`681.2 ns`** (**19.2× faster**) | **`0 B` / `0 allocs`** |
+| `BenchCdnCacheHit4KB` | `274.2 ns` (`13.91 GB/s`) | **`273.1 ns`** (`13.97 GB/s`) | `0 B` / `0 allocs` |
+| `BenchCompressGzip4KB` | `56.4 us` (`69.3 MB/s`) | **`33.0 us`** (`118.4 MB/s`, **1.71×**) | `38.6 KB` / `26 allocs` |
+| `BenchCompressBrotli4KB` | `252.9 us` (`15.4 MB/s`) | **`83.5 us`** (`46.8 MB/s`, **3.03×**) | `143.4 KB` / `118 allocs` |
+| `BenchCompressZstd4KB` | `43.3 us` (`90.1 MB/s`) | **`45.1 us`** (`86.6 MB/s`) | `545.4 KB` / `62 allocs` |
+| `BenchParseHttp1AntiSmuggling` | `3.3 us` (`43.5 MB/s`) | **`3.2 us`** (`44.3 MB/s`) | `819 B` / `12 allocs` |
+| `BenchRouteMatch` | `59.8 ns` | **`74.9 ns`** (ByteTree bucketed) | `0 B` / `0 allocs` |
+| `BenchLinFnInvoke` | `1.7 us` | **`1.6 us`** | `721 B` / `7 allocs` |
+| `BenchH3EdgeTranslation` | `12.9 us` | **`11.7 us`** | `5.9 KB` / `72 allocs` |
+| `BenchRenderZeroCdnDashboard` | `350.5 us` | **`328.0 us`** | `148.8 KB` / `1409 allocs` |
 
 ## License
 
