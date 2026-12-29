@@ -1,31 +1,55 @@
+English | [简体中文](README.zh-CN.md)
+
 # lin-edge
 
-[中文文档](README.zh-CN.md)
-
-**Pure-Lin all-in-one edge proxy with real TLS 1.3 (+ optional mTLS) & GM/T 0024 TLCP socket termination, WebSocket/gRPC/streaming large-body proxy, dynamic Nacos/etcd upstream discovery, OpenTelemetry W3C tracing, 2-tier CDN with Singleflight, `gzip` / `brotli` / `zstd` negotiation, `lin-fn` serverless runtime, `loom-ui` ops dashboard, and Prometheus metrics.**
+**Pure-Lin all-in-one edge proxy (`v0.2.0`) with native TLS 1.3 (+ optional mTLS) & GM/T 0024 TLCP socket termination, WebSocket/gRPC/streaming large-body proxy, dynamic Nacos/etcd upstream discovery, OpenTelemetry W3C tracing, 2-tier CDN with Singleflight, `gzip` / `brotli` / `zstd` negotiation, `lin-fn` serverless runtime, `loom-ui` ops dashboard, and Prometheus metrics.**
 
 - **100% Pure Lin**: Zero `unsafe`, zero FFI (`std.ffi` / `@Extern` / `@Link`), zero JVM/Node/CGO runtime dependencies.
-- **Embeddable Library + Standalone Single Binary**: Embed `lin_edge.EdgeEngine` / `EdgeServer` / `EdgeTlsServer` / `EdgeTlcpServer` in any Lin application, or run the `lin-edge` CLI binary directly (`2.7 MiB` stripped, `~3.3 MiB` idle RSS).
+- **Embeddable Library + Standalone Single Binary**: Embed `lin_edge.EdgeEngine` / `EdgeServer` / `EdgeTlsServer` / `EdgeTlcpServer` in any Lin application, or run the `lin-edge` CLI binary directly (`3.8 MiB` stripped with CLI TLS flags, `3.98 MiB` idle RSS).
 
-## Architecture & Core Modules
+## Installation
+
+Requires **Lin `>=0.22.0`**.
+
+```toml
+[dependencies]
+lin_edge = { pkg = "lin-community/lin-edge", version = "0.2.0" }
+```
+
+## Architecture & Directory Layout (`src/` Acyclic DAG)
+
+```text
+lin-edge/
+├── cmd/lin-edge/main.lin        # Standalone CLI with TLS 1.3/mTLS flags & env vars
+└── src/
+    ├── lin_edge.lin             # Root facade (core target-independent APIs)
+    ├── lin_edge_net.lin         # Network facade (HAS_NET && HAS_THREADS)
+    ├── core/                    # config.lin, security.lin, types.lin
+    ├── cache/                   # cdn_cache.lin, compress.lin
+    ├── tls/                     # acme_tls.lin, tls_listener.lin
+    ├── proxy/                   # grpc_proxy.lin, stream_proxy.lin, ws_proxy.lin
+    ├── routing/                 # discovery.lin, lin_fn.lin, router.lin, upstream.lin
+    ├── ops/                     # dashboard.lin, tracing.lin
+    └── server/server.lin        # Multi-coroutine Keep-Alive EdgeServer
+```
 
 | Module | File | Capabilities |
 | :--- | :--- | :--- |
-| Zero-Trust HTTP/1.1 & Security | `src/security.lin` | Anti-smuggling HTTP/1.1 parser (blocks `CL.CL`, `CL.TE`, `TE.CL`, obfuscated TE, obs-fold, CTL/NUL), path traversal canonicalizer (`..`, `%2e%2e`, `%252e%252e`, `\`, NUL), SSRF host guard (RFC1918, loopback, `169.254.169.254`, decimal/octal/hex IPv4, `::1`, `::ffff:127.0.0.1`, `fc00::/7`, `fe80::/10`) |
-| Dynamic TOML Config | `src/config.lin` | `ParseEdgeConfigToml` via `lin-community/toml` + thread-safe atomic `ConfigStore.ReloadToml` |
-| L7 Router | `src/router.lin` | Zero-alloc exact / longest-prefix / wildcard `*` routing to static files, upstream pools, or `lin-fn` functions |
-| 2-Tier CDN & Singleflight | `src/cdn_cache.lin` | Bounded L1 LRU (`ETag`/`304`, `Range` `206`/`416`, `Cache-Control`), L2 `storage-kit` 4KB `PageCache` with CRC32C tamper detection, and concurrent `SingleflightGroup` origin-fetch coalescing |
-| Content Compression | `src/compress.lin` | RFC `Accept-Encoding` q-weight negotiation across `zstd` (`zstd-pure`), `br` (`brotli`), and `gzip`, with `Vary: Accept-Encoding` |
-| ACME & TLS / TLCP | `src/acme_tls.lin`, `src/tls_listener.lin` | Strict HTTP-01 challenge token store + real `EdgeTlsServer` (TLS 1.3 + optional mTLS `requireClientAuth`/`clientRootCaPem`) & `EdgeTlcpServer` (GM/T 0024 dual-cert TLCP 1.1) with zero-downtime certificate hot-swap |
-| WebSocket Reverse Proxy | `src/ws_proxy.lin` | RFC 6455 `Upgrade: websocket` + `Sec-WebSocket-Key` & SSRF validation, hop-by-hop stripping, bounded bidirectional tunnel with idle timeout, frame length & total relay caps |
-| HTTP/2 & gRPC Proxy | `src/grpc_proxy.lin` | `application/grpc` & `h2c`/ALPN `h2` routing, strict 5-byte length-prefixed frame validation, RFC 9112 chunked `grpc-status`/`grpc-message` trailer passthrough |
-| Streaming Proxy | `src/stream_proxy.lin` | Bounded 16 KiB chunked pass-through for multi-MiB request/response bodies avoiding full-body heap buffering while enforcing `maxBodyBytes` & anti-smuggling guards |
-| Dynamic Upstreams | `src/upstream.lin`, `src/discovery.lin` | `UpstreamWatcher` DIP trait, real `NacosUpstreamWatcher` (`nacos`) & `EtcdUpstreamWatcher` (`etcd`), `DynamicUpstreamSyncer`, atomic snapshot hot-swap with graceful draining |
-| OpenTelemetry Tracing | `src/tracing.lin` | W3C `traceparent`/`tracestate` propagation via `otel`, low-cardinality Server spans (route, cache HIT/MISS, upstream retries), bounded span retention, zero sensitive header leaks |
-| Serverless Runtime (`lin-fn`) | `src/lin_fn.lin` | Sandboxed `FnRuntime` with hard `WasmSandboxBudget` quotas (fuel, input/output bytes, timeout), versioned `Deploy` + atomic `Rollback`, cold/warm telemetry |
-| Observability & Ops UI | `src/dashboard.lin` | Built-in `/_edge/dashboard` rendered with `loom-ui` (Lin Cyan light/dark theme) and `/metrics` via `prometheus` |
-| HTTP/1.1 Server | `src/server.lin` | Multi-coroutine Keep-Alive `EdgeServer` on `std.net.TcpListener` + `spawn` |
-| Standalone CLI | `cmd/lin-edge/main.lin` | Single-binary edge server (`[[bin]] name = "lin-edge"`) |
+| Zero-Trust HTTP/1.1 & Security | `src/core/security.lin` | Anti-smuggling HTTP/1.1 parser (blocks `CL.CL`, `CL.TE`, `TE.CL`, obfuscated TE, obs-fold, CTL/NUL), path traversal canonicalizer (`..`, `%2e%2e`, `%252e%252e`, `\`, NUL), SSRF host guard (RFC1918, loopback, `169.254.169.254`, decimal/octal/hex IPv4, `::1`, `::ffff:127.0.0.1`, `fc00::/7`, `fe80::/10`) |
+| Dynamic TOML Config | `src/core/config.lin` | `ParseEdgeConfigToml` via `lin-community/toml` + thread-safe atomic `ConfigStore.ReloadToml` |
+| L7 Router | `src/routing/router.lin` | Zero-alloc exact / longest-prefix / wildcard `*` routing to static files, upstream pools, or `lin-fn` functions |
+| 2-Tier CDN & Singleflight | `src/cache/cdn_cache.lin` | Bounded L1 LRU (`ETag`/`304`, `Range` `206`/`416`, `Cache-Control`), L2 `storage-kit` 4KB `PageCache` with CRC32C tamper detection, and concurrent `SingleflightGroup` origin-fetch coalescing |
+| Content Compression | `src/cache/compress.lin` | RFC `Accept-Encoding` q-weight negotiation across `zstd` (`zstd-pure`), `br` (`brotli`), and `gzip`, with `Vary: Accept-Encoding` |
+| ACME & TLS / TLCP | `src/tls/acme_tls.lin`, `src/tls/tls_listener.lin` | Strict HTTP-01 challenge token store + real `EdgeTlsServer` (TLS 1.3 + optional mTLS `requireClientAuth`/`clientRootCaPem`) & `EdgeTlcpServer` (GM/T 0024 dual-cert TLCP 1.1) with zero-downtime certificate hot-swap |
+| WebSocket Reverse Proxy | `src/proxy/ws_proxy.lin` | RFC 6455 `Upgrade: websocket` + `Sec-WebSocket-Key` & SSRF validation, hop-by-hop stripping, bounded bidirectional tunnel with idle timeout, frame length & total relay caps |
+| HTTP/2 & gRPC Proxy | `src/proxy/grpc_proxy.lin` | `application/grpc` & `h2c`/ALPN `h2` routing, strict 5-byte length-prefixed frame validation, RFC 9112 chunked `grpc-status`/`grpc-message` trailer passthrough |
+| Streaming Proxy | `src/proxy/stream_proxy.lin` | Bounded 16 KiB chunked pass-through for multi-MiB request/response bodies avoiding full-body heap buffering while enforcing `maxBodyBytes` & anti-smuggling guards |
+| Dynamic Upstreams | `src/routing/upstream.lin`, `src/routing/discovery.lin` | `UpstreamWatcher` DIP trait, real `NacosUpstreamWatcher` (`nacos`) & `EtcdUpstreamWatcher` (`etcd`), `DynamicUpstreamSyncer`, atomic snapshot hot-swap with graceful draining |
+| OpenTelemetry Tracing | `src/ops/tracing.lin` | W3C `traceparent`/`tracestate` propagation via `otel`, low-cardinality Server spans (route, cache HIT/MISS, upstream retries), bounded span retention, zero sensitive header leaks |
+| Serverless Runtime (`lin-fn`) | `src/routing/lin_fn.lin` | Sandboxed `FnRuntime` with hard `WasmSandboxBudget` quotas (fuel, input/output bytes, timeout), versioned `Deploy` + atomic `Rollback`, cold/warm telemetry |
+| Observability & Ops UI | `src/ops/dashboard.lin` | Built-in `/_edge/dashboard` rendered with `loom-ui` (Lin Cyan light/dark theme) and `/metrics` via `prometheus` |
+| HTTP/1.1 Server | `src/server/server.lin` | Multi-coroutine Keep-Alive `EdgeServer` on `std.net.TcpListener` + `spawn` |
+| Standalone CLI | `cmd/lin-edge/main.lin` | Single-binary edge server (`[[bin]] name = "lin-edge"`) with `--tls-listen`, `--tls-cert`, `--tls-key`, `--tls-client-ca`, `--tls-require-client-cert` |
 
 ## Quick Start
 
@@ -33,11 +57,16 @@
 
 ```bash
 # Build single binary
-lin build cmd/lin-edge --opt speed -o lin-edge
+lin build cmd/lin-edge --opt speed --strip -o lin-edge
 
-# Launch static + reverse proxy + serverless + dashboard + metrics
+# Launch static + reverse proxy + serverless + dashboard + metrics (+ optional TLS 1.3/mTLS)
 ./lin-edge \
   --listen 127.0.0.1:8080 \
+  --tls-listen 127.0.0.1:8443 \
+  --tls-cert ./certs/server.pem \
+  --tls-key ./certs/server-key.pem \
+  --tls-client-ca ./certs/client-ca.pem \
+  --tls-require-client-cert \
   --static-dir ./public \
   --upstream 127.0.0.1:9001 \
   --allow-loopback \
@@ -93,16 +122,26 @@ pub fun Main() -> I64 {
   - HTTP/1.1 parser strictly rejects ambiguous framing (`CL.CL`, `CL.TE`, `TE.CL`, obfuscated `Transfer-Encoding`), obs-fold headers, NUL/CTL bytes, and oversized headers/bodies (`400` / `413`).
   - Static path canonicalizer rejects raw and double-encoded traversal (`..`, `%2e%2e`, `%252e%252e`, `\`, NUL) with `403`.
   - Upstream SSRF guard blocks loopback, RFC1918 private networks, link-local / cloud metadata (`169.254.169.254`), non-canonical decimal/octal/hex IPv4, IPv6 loopback/ULA/link-local, and IPv4-mapped IPv6 addresses by default (loopback requires explicit opt-in `allowLoopbackUpstreams`).
+  - CLI TLS options fail closed on partial/invalid PEM or `requireClientAuth` without CA roots, and strip client-spoofed `x-tls-client-cn` headers.
   - `lin-fn` enforces hard fuel, input/output payload, and timeout quotas per invocation.
 - **Honest Scope Declaration**:
-  - `EdgeServer` serves HTTP/1.1 Keep-Alive over TCP sockets; `CertManager` manages SNI routing and atomic TLS 1.3 / GM/T 0024 dual-cert TLCP hot-swap profiles (`epoch`), ready to pair with external or `lin-community/tls` / `tlcp` transport listeners when terminating encrypted sockets directly.
+  - `EdgeTlsServer` performs native RFC 8446 TLS 1.3 (+ optional mTLS) termination with zero-downtime hot-swap; `EdgeTlcpServer` and external Nacos/etcd daemons are tested via unit/adapter checks rather than live external daemons offline.
+  - gRPC proxy uses HTTP/1.1 + 5-byte length-prefixed framing + chunked trailers (not full HTTP/2 stream multiplexing).
   - `lin-fn` executes native in-process handlers under deterministic `WasmSandboxBudget` quotas and provides clean extension points for external `wasm32-wasi` or `.lbc` hot-update runners.
 
 ## Benchmarks & External Tool Verification
 
-Measured with `lin 0.22.0-dev` on Apple Silicon (`--opt speed`).
+Measured with `lin 0.22.0-dev` on `aarch64-macos` (`--opt speed`).
 
-### Microbenchmarks (`lin bench --samples 5`)
+### v0.2.0 Verification & Footprint
+
+- **Binary Size**: **`3.8 MiB`** (`4,002,836 B`, `cmd/lin-edge --opt speed --strip` incl. CLI TLS flags)
+- **Memory**: **`3.98 MiB`** idle RSS · **`18.19 MiB`** post-bench RSS
+- **Tests**: `13/13` ×4 (`none` `3.21s` / `size` `4.49s` / `speed` `6.13s` / `--race` `5.83s`); `check --deny-warnings` `0w` across native, `cmd/lin-edge`, and `x86_64-linux`
+- **HTTP Stress (`ab -n 3000 -c 16 -k`, `0` errors)**: `/healthz` **`50,283.26 req/s`** (P99 `2 ms`) · `/fn/hello` **`44,924.98 req/s`** (P99 `4 ms`)
+- **Live TLS 1.3 + mTLS / Proxy E2E**: hot-swap, anti-spoof `x-tls-client-cn`, WS/gRPC 5B/streaming 2 MiB proxy, and OTel W3C `traceparent` verified
+
+### Microbenchmarks (`lin bench --samples 5`, v0.1 baseline)
 
 | Benchmark | Latency / Throughput | Alloc / Op | Notes |
 | :--- | :---: | :---: | :--- |
@@ -114,11 +153,7 @@ Measured with `lin 0.22.0-dev` on Apple Silicon (`--opt speed`).
 | `BenchCompressBrotli4KB` | `241.3 us/op` (`16.2 MB/s`) | — | Pure-Lin `brotli` |
 | `BenchLinFnInvoke` | `1.5 us/op` | `7 allocs` | Fuel-metered function invocation |
 
-### Real External Tool Stress (`curl` + raw TCP + ApacheBench `ab -n 5000 -c 32 -k`)
-
-- **Binary size**: `7.5 MB` unstripped / **`2.3 MB`** (`--strip`)
-- **Memory footprint**: **`4.4 MiB`** (`4,480 KiB`) idle RSS · **`17.4 MiB`** (`17,824 KiB`) peak RSS after 15,000 requests
-- **End-to-end `curl` & raw TCP checks**: static + `ETag` + `304`, `Range: bytes=0-63` (`206`, 64B), `Accept-Encoding: gzip` (`gzip -dc` byte-identical), ACME HTTP-01, `/_edge/dashboard`, `/metrics`, `/fn/hello`, `/api/items` proxy `X-Cache: MISS -> HIT`, raw CL.TE smuggling -> `400 Bad Request`, `%2e%2e` traversal -> `403 Forbidden`
+### v0.1 Plain HTTP Stress (`ab -n 5000 -c 32 -k`, `2.3 MiB` stripped)
 
 | Endpoint (`ab -n 5000 -c 32 -k`) | Throughput | Mean Latency | P50 / P99 | Failed |
 | :--- | :---: | :---: | :---: | :---: |
