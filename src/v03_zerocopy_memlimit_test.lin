@@ -1,0 +1,359 @@
+//! Tests for `edge` v0.3.2 `Lin 0.22.0-rc.1` & `smart-socket 0.2.3` zero-copy and
+//! container memory-limit dividends:
+//! - Bidirectional L4 TCP proxy & tunnel relay via `std.net.TcpStream.SpliceTo`
+//! - Zero-copy L7 static file & byte-range serving via `smart-http` `SendFile` / `SendFileRange`
+//!   (with path traversal guards and hardened security headers)
+//! - Container GC soft memory limit (`LIN_MEMLIMIT` / `EdgeConfig.memoryLimit` / `SetMemoryLimit`)
+
+import std.fs
+import std.net
+import std.os
+import std.strings
+import std.testing
+import std.time
+
+fun ReadExactTcp(var stream: net.TcpStream, total: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(total)
+	for out.Len() < total {
+		let rem = total - out.Len()
+		let want = if rem > 16384 { 16384 } else { rem }
+		match stream.Read(out, want) {
+			.Ok(n) => if n <= 0 {
+				break
+			}
+			.Err(_) => break
+		}
+	}
+	out
+}
+
+fun WriteAllTcpTest(var stream: net.TcpStream, data: Slice[U8]) -> Bool {
+	var pos: I64 = 0
+	for pos < data.Len() {
+		match stream.Write(data[pos..data.Len()]) {
+			.Ok(n) => {
+				if n <= 0 {
+					return false
+				}
+				pos += n
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun ReadHttpResponseFull(var stream: net.TcpStream) -> struct(String, List[U8]) {
+	let raw = List[U8].WithCapacity(4096)
+	var hdrEnd: I64 = -1
+	for hdrEnd < 0 {
+		let chunk = List[U8].WithCapacity(4096)
+		match stream.Read(chunk, 4096) {
+			.Ok(n) => {
+				if n <= 0 {
+					break
+				}
+				raw.AppendSlice(chunk.AsSlice())
+			}
+			.Err(_) => break
+		}
+		let s = String.FromBytes(raw.AsSlice())
+		if let .Some(idx) = s.IndexOf("\r\n\r\n") {
+			hdrEnd = idx
+		}
+	}
+	if hdrEnd < 0 {
+		return .(String.FromBytes(raw.AsSlice()), [])
+	}
+	let headStr = String.FromBytes(raw.AsSlice()[0..hdrEnd])
+	var contentLen: I64 = 0
+	let lines = headStr.Split("\r\n")
+	var li: I64 = 1
+	for li < lines.Len() {
+		let lower = lines[li].ToAsciiLower()
+		if lower.StartsWith("content-length:") {
+			let v = lines[li].Slice(15, lines[li].Len()).Trim()
+			contentLen = I64.Parse(v) ?? 0
+		}
+		li += 1
+	}
+	let bodyStart = hdrEnd + 4
+	let body = List[U8].WithCapacity(contentLen)
+	if raw.Len() > bodyStart {
+		let avail = raw.Len() - bodyStart
+		let take = if avail > contentLen {
+			contentLen
+		} else {
+			avail
+		}
+		body.AppendSlice(raw.AsSlice()[bodyStart..bodyStart + take])
+	}
+	for body.Len() < contentLen {
+		let rem = contentLen - body.Len()
+		let want = if rem > 16384 { 16384 } else { rem }
+		match stream.Read(body, want) {
+			.Ok(n) => if n <= 0 {
+				break
+			}
+			.Err(_) => break
+		}
+	}
+	.(headStr, body)
+}
+
+@Test
+fun TestEdgeMemoryLimitParserConfigAndApply(t: ^testing.Test) {
+	t.Equal(ParseMemoryLimitBytes("134217728"), .Some(134_217_728))
+	t.Equal(ParseMemoryLimitBytes("2048B"), .Some(2048))
+	t.Equal(ParseMemoryLimitBytes("64KiB"), .Some(64 * 1024))
+	t.Equal(ParseMemoryLimitBytes("512MiB"), .Some(512 * 1024 * 1024))
+	t.Equal(ParseMemoryLimitBytes("1 GiB"), .Some(1024 * 1024 * 1024))
+	t.Equal(ParseMemoryLimitBytes("2G"), .Some(2 * 1024 * 1024 * 1024))
+	t.Equal(ParseMemoryLimitBytes("off"), .Some(MEMORY_LIMIT_UNLIMITED))
+	t.Equal(ParseMemoryLimitBytes("UNLIMITED"), .Some(MEMORY_LIMIT_UNLIMITED))
+
+	t.Assert(ParseMemoryLimitBytes("").IsNone())
+	t.Assert(ParseMemoryLimitBytes("0").IsNone())
+	t.Assert(ParseMemoryLimitBytes("-128MiB").IsNone())
+	t.Assert(ParseMemoryLimitBytes("abcMiB").IsNone())
+	t.Assert(ParseMemoryLimitBytes("128XB").IsNone())
+
+	// Verify TOML parsing & validation of runtime.memory_limit.
+	let validToml = """
+		[server]
+		listen = "127.0.0.1:0"
+		[runtime]
+		memory_limit = "256MiB"
+
+		"""
+	let parsed = t.AssertOk(ParseEdgeConfigToml(validToml))
+	t.Equal(parsed.memoryLimit, "256MiB")
+
+	let invalidToml = """
+		[server]
+		listen = "127.0.0.1:0"
+		[runtime]
+		memory_limit = "not-a-size"
+
+		"""
+	t.Assert(ParseEdgeConfigToml(invalidToml).IsErr(), "invalid memory_limit must fail config validation")
+
+	// Apply and restore live GC soft memory limit via std.runtime.SetMemoryLimit.
+	let prev = CurrentMemoryLimit()
+	defer {
+		_ = ApplyMemoryLimit(if prev == MEMORY_LIMIT_UNLIMITED {
+			"off"
+		} else {
+			prev.ToString()
+		})
+	}
+	let applied = t.AssertOk(ApplyMemoryLimit("256MiB"))
+	t.Equal(applied, .Some(256 * 1024 * 1024))
+	t.Equal(CurrentMemoryLimit(), 256 * 1024 * 1024)
+	t.Assert(ApplyMemoryLimit("bad-cap").IsErr())
+}
+
+@Test
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun TestEdgeL4TcpProxySpliceBidirectionalLoopback(t: ^testing.Test) {
+	// Start loopback TCP echo-plus-transform backend that receives 128 KiB from client,
+	// validates every byte, and sends back 96 KiB of distinct payload before closing.
+	let upLn = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	defer {
+		var l = upLn
+		l.Close()
+	}
+	let upPort = upLn.Port() as I64
+
+	let c2uLen: I64 = 131_072
+	let u2cLen: I64 = 98_304
+	let c2uExpected = List[U8].WithCapacity(c2uLen)
+	var i: I64 = 0
+	for i < c2uLen {
+		c2uExpected.Push((i * 31 + 7 & 0xFF) as U8)
+		i += 1
+	}
+	let u2cExpected = List[U8].WithCapacity(u2cLen)
+	var j: I64 = 0
+	for j < u2cLen {
+		u2cExpected.Push((j * 17 + 131 & 0xFF) as U8)
+		j += 1
+	}
+
+	let upCh = Channel[Bool].New(1)
+	let upTask = spawn {
+		match upLn.Accept() {
+			.Ok(s0) => {
+				var s = s0
+				defer s.Close()
+				s.SetReadTimeout(time.Duration.FromMillis(5000))
+				s.SetWriteTimeout(time.Duration.FromMillis(5000))
+				let got = ReadExactTcp(var s, c2uLen)
+				var ok = got.Len() == c2uLen
+				var k: I64 = 0
+				for ok && k < c2uLen {
+					if got[k] != c2uExpected[k] {
+						ok = false
+					}
+					k += 1
+				}
+				if ok {
+					ok = WriteAllTcpTest(var s, u2cExpected.AsSlice())
+				}
+				_ = s.Shutdown(.Write)
+				_ = upCh.TrySend(ok)
+			}
+			.Err(_) => {
+				_ = upCh.TrySend(false)
+			}
+		}
+	}
+
+	let pool = t.AssertOk(UpstreamPool.New(
+		UpstreamPoolConfig{
+			name: "l4-backend"
+			policy: .WeightedRoundRobin
+			targets: [UpstreamTarget{ host: "127.0.0.1"; port: upPort; weight: 1 }]
+		},
+		true,
+		3,
+		5000,
+	))
+	let l4Srv = t.AssertOk(L4TcpProxyServer.Bind("127.0.0.1:0", pool, L4TcpProxyLimits{ ioTimeoutMs: 5000; maxBytesPerDirection: -1 }))
+	l4Srv.StartBackground()
+	defer l4Srv.Shutdown()
+
+	var cli = t.AssertOk(net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), l4Srv.Port())))
+	defer cli.Close()
+	cli.SetReadTimeout(time.Duration.FromMillis(5000))
+	cli.SetWriteTimeout(time.Duration.FromMillis(5000))
+
+	t.Assert(WriteAllTcpTest(var cli, c2uExpected.AsSlice()))
+	_ = cli.Shutdown(.Write)
+
+	let reply = ReadExactTcp(var cli, u2cLen)
+	t.Equal(reply.Len(), u2cLen, "client must receive exact 96 KiB from L4 splice proxy")
+	var ri: I64 = 0
+	for ri < u2cLen {
+		if reply[ri] != u2cExpected[ri] {
+			t.Fail("L4 splice reply mismatch at byte " + ri.ToString())
+			break
+		}
+		ri += 1
+	}
+	let upOk = <-upCh ?? false
+	_ = upTask.Join()
+	t.Assert(upOk, "upstream must receive byte-exact 128 KiB via zero-copy SpliceTo")
+
+	// Wait briefly for L4 server handler coroutine to record counters.
+	var spins: I64 = 0
+	for spins < 50 && l4Srv.HandledConnections() == 0 {
+		time.SleepMillis(10)
+		spins += 1
+	}
+	t.Equal(l4Srv.HandledConnections(), 1)
+	t.Equal(l4Srv.TotalRelayedBytes(), c2uLen + u2cLen)
+}
+
+@Test
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun TestEdgeSmartHttpSendFileRangeAndTraversalGuards(t: ^testing.Test) {
+	let tmpDir = os.TempDir() + "/edge-sendfile-test-" + time.NowNanos().ToString()
+	t.AssertOk(fs.EnsureDir(tmpDir + "/assets"))
+	defer {
+		_ = fs.RemoveAll(tmpDir)
+	}
+
+	let fileLen: I64 = 98_304
+	let payload = List[U8].WithCapacity(fileLen)
+	var i: I64 = 0
+	for i < fileLen {
+		payload.Push((i * 13 + 5 & 0xFF) as U8)
+		i += 1
+	}
+	let filePath = tmpDir + "/assets/bundle.bin"
+	t.AssertOk(fs.WriteBytes(filePath, payload.AsSlice()))
+
+	var cfg = EdgeConfig.Default()
+	cfg.staticDir = tmpDir
+	cfg.h3AltSvc = EdgeConfig.DefaultAltSvc(443, 3600)
+	cfg.routes = [
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/assets/"
+			target: .Static
+			cacheTtlSec: 60
+		},
+	]
+	let engine = t.AssertOk(EdgeEngine.New(cfg))
+	let srv = t.AssertOk(SmartEdgeServer.Bind(engine, "127.0.0.1:0"))
+	srv.StartBackground()
+	defer srv.Shutdown()
+
+	var cli = t.AssertOk(net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), srv.Port())))
+	defer cli.Close()
+	cli.SetReadTimeout(time.Duration.FromMillis(5000))
+	cli.SetWriteTimeout(time.Duration.FromMillis(5000))
+
+	// 1. Full zero-copy SendFile (200 OK) with hardened security headers.
+	let reqFull = "GET /assets/bundle.bin HTTP/1.1\r\nHost: edge.local\r\n\r\n"
+	t.Assert(WriteAllTcpTest(var cli, reqFull.Bytes()))
+	let .(h1, b1) = ReadHttpResponseFull(var cli)
+	t.Assert(h1.Contains("HTTP/1.1 200 OK"), "expected 200 OK, got: " + h1)
+	t.Assert(h1.Contains("X-Edge-SendFile: true"))
+	t.Assert(h1.Contains("X-Content-Type-Options: nosniff"))
+	t.Assert(h1.Contains("X-Frame-Options: DENY"))
+	t.Assert(h1.Contains("Referrer-Policy: no-referrer"))
+	t.Assert(h1.Contains("Accept-Ranges: bytes"))
+	t.Assert(h1.Contains(#"Alt-Svc: h3=":443"; ma=3600"#))
+	t.Equal(b1.Len(), fileLen)
+	var fi: I64 = 0
+	for fi < fileLen {
+		if b1[fi] != payload[fi] {
+			t.Fail("SendFile full body mismatch at " + fi.ToString())
+			break
+		}
+		fi += 1
+	}
+
+	// 2. Partial byte-range SendFileRange (206 Partial Content) on the SAME keep-alive connection.
+	let rangeStart: I64 = 1024
+	let rangeEnd: I64 = 33_791
+	let rangeLen = rangeEnd - rangeStart + 1
+	let reqRange = "GET /assets/bundle.bin HTTP/1.1\r\nHost: edge.local\r\nRange: bytes=1024-33791\r\n\r\n"
+	t.Assert(WriteAllTcpTest(var cli, reqRange.Bytes()))
+	let .(h2, b2) = ReadHttpResponseFull(var cli)
+	t.Assert(h2.Contains("HTTP/1.1 206 Partial Content"), "expected 206, got: " + h2)
+	t.Assert(h2.Contains("Content-Range: bytes 1024-33791/98304"))
+	t.Assert(h2.Contains("X-Edge-SendFile: true"))
+	t.Equal(b2.Len(), rangeLen)
+	var ri: I64 = 0
+	for ri < rangeLen {
+		if b2[ri] != payload[rangeStart + ri] {
+			t.Fail("SendFileRange body mismatch at " + ri.ToString())
+			break
+		}
+		ri += 1
+	}
+
+	// 3. Unsatisfiable Range returns 416.
+	let req416 = "GET /assets/bundle.bin HTTP/1.1\r\nHost: edge.local\r\nRange: bytes=200000-200100\r\n\r\n"
+	t.Assert(WriteAllTcpTest(var cli, req416.Bytes()))
+	let .(h3, _) = ReadHttpResponseFull(var cli)
+	t.Assert(h3.Contains("HTTP/1.1 416"), "expected 416, got: " + h3)
+	t.Assert(h3.Contains("Content-Range: bytes */98304"))
+
+	// 4. Path traversal attempts blocked fail-closed (403 Forbidden) with security headers!
+	let reqTrav = "GET /assets/%2e%2e/%2e%2e/etc/passwd HTTP/1.1\r\nHost: edge.local\r\n\r\n"
+	t.Assert(WriteAllTcpTest(var cli, reqTrav.Bytes()))
+	let .(h4, _) = ReadHttpResponseFull(var cli)
+	t.Assert(h4.Contains("HTTP/1.1 403"), "expected 403 traversal block, got: " + h4)
+	t.Assert(h4.Contains("X-Content-Type-Options: nosniff"))
+
+	// 5. Keep-alive framing remains 100% synced after SendFile + 206 + 416 + 403!
+	let reqHealth = "GET /healthz HTTP/1.1\r\nHost: edge.local\r\nConnection: close\r\n\r\n"
+	t.Assert(WriteAllTcpTest(var cli, reqHealth.Bytes()))
+	let .(h5, b5) = ReadHttpResponseFull(var cli)
+	t.Assert(h5.Contains("HTTP/1.1 200 OK"))
+	t.Assert(String.FromBytes(b5.AsSlice()).Contains(#""status":"ok""#))
+}

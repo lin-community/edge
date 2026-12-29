@@ -494,30 +494,19 @@ pub fun StreamForwardTcpToUpstream(
 			}
 			sent += take
 		}
-		let chunkBuf = List[U8].WithCapacity(STREAM_CHUNK_BYTES)
-		for sent < head.contentLength {
+		if sent < head.contentLength {
 			let remain = head.contentLength - sent
-			let want = if remain > STREAM_CHUNK_BYTES {
-				STREAM_CHUNK_BYTES
-			} else {
-				remain
-			}
-			chunkBuf.Clear()
-			match clientConn.Read(chunkBuf, want) {
-				.Ok(n) => {
-					if n == 0 {
+			match clientConn.SpliceTo(var upConn, remain) {
+				.Ok(copied) => {
+					sent += copied
+					if sent < head.contentLength {
 						pool.FinishNodeTarget(addrStr, false)
 						return .Err(edge_core.EdgeError.New(.BadRequest, "client EOF mid streaming request body"))
 					}
-					if !WriteAllTcp(var upConn, chunkBuf.AsSlice()) {
-						pool.FinishNodeTarget(addrStr, false)
-						return .Err(edge_core.EdgeError.New(.UpstreamError, "failed streaming request body chunk"))
-					}
-					sent += n
 				}
 				.Err(e) => {
 					pool.FinishNodeTarget(addrStr, false)
-					return .Err(edge_core.EdgeError.New(.Io, "client streaming read error: " + e.ToString()))
+					return .Err(edge_core.EdgeError.New(.Io, "client streaming splice error: " + e.ToString()))
 				}
 			}
 		}
@@ -547,44 +536,42 @@ pub fun StreamForwardTcpToUpstream(
 		}
 		streamedResp += respHead.leftover.Len()
 	}
-	let respChunk = List[U8].WithCapacity(STREAM_CHUNK_BYTES)
-	let maxWireResp = if respHead.isChunked {
-		maxBodyBytes + 65536
-	} else {
-		maxBodyBytes
-	}
-	for true {
-		if respHead.hasContentLength && streamedResp >= respHead.contentLength {
-			break
-		}
-		let remainCap = maxWireResp - streamedResp
-		if remainCap <= 0 {
-			pool.FinishNodeTarget(addrStr, false)
-			return .Err(edge_core.EdgeError.New(.PayloadTooLarge, "streaming upstream response exceeded maxBodyBytes"))
-		}
-		var want = if remainCap > STREAM_CHUNK_BYTES {
-			STREAM_CHUNK_BYTES
-		} else {
-			remainCap
-		}
-		if respHead.hasContentLength {
+	if respHead.hasContentLength {
+		if respHead.contentLength > streamedResp {
 			let remCl = respHead.contentLength - streamedResp
-			if remCl < want {
-				want = remCl
-			}
+			_ = upConn.SpliceTo(var clientConn, remCl)
 		}
-		respChunk.Clear()
-		match upConn.Read(respChunk, want) {
-			.Ok(n) => {
-				if n == 0 {
-					break
-				}
-				if !WriteAllTcp(var clientConn, respChunk.AsSlice()) {
-					break
-				}
-				streamedResp += n
+	} else {
+		let respChunk = List[U8].WithCapacity(STREAM_CHUNK_BYTES)
+		let maxWireResp = if respHead.isChunked {
+			maxBodyBytes + 65536
+		} else {
+			maxBodyBytes
+		}
+		for true {
+			let remainCap = maxWireResp - streamedResp
+			if remainCap <= 0 {
+				pool.FinishNodeTarget(addrStr, false)
+				return .Err(edge_core.EdgeError.New(.PayloadTooLarge, "streaming upstream response exceeded maxBodyBytes"))
 			}
-			.Err(_) => break
+			let want = if remainCap > STREAM_CHUNK_BYTES {
+				STREAM_CHUNK_BYTES
+			} else {
+				remainCap
+			}
+			respChunk.Clear()
+			match upConn.Read(respChunk, want) {
+				.Ok(n) => {
+					if n == 0 {
+						break
+					}
+					if !WriteAllTcp(var clientConn, respChunk.AsSlice()) {
+						break
+					}
+					streamedResp += n
+				}
+				.Err(_) => break
+			}
 		}
 	}
 	pool.FinishNodeTarget(addrStr, respHead.status < 500)

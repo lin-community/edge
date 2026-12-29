@@ -2,8 +2,11 @@
 //! (`SmartHttpServer`, `HttpHandler`, `RadixRouter`, `RequestCtx`, `RequestCtxPool`, `HttpLimits`,
 //! `SwitchableProtocol` / `Hijack` WebSocket/TCP upgrade passthrough, TLS 1.3/mTLS, and SM2 TLCP).
 
+import resilience
 import smart_http
+import std.fs
 import std.strings
+import edge.cache as edge_cache
 import edge.core as edge_core
 import edge.proxy as edge_proxy
 
@@ -115,6 +118,104 @@ pub fun WriteEdgeResponseToCtx(var ctx: smart_http.RequestCtx, resp: edge_core.E
 	}
 }
 
+fun ApplyStaticSecurityHeaders(var ctx: smart_http.RequestCtx, altSvc: String) {
+	ctx.SetHeader("X-Content-Type-Options", "nosniff")
+	ctx.SetHeader("X-Frame-Options", "DENY")
+	ctx.SetHeader("Referrer-Policy", "no-referrer")
+	ctx.SetHeader("Accept-Ranges", "bytes")
+	ctx.SetHeader("X-Edge-SendFile", "true")
+	if altSvc.Len() > 0 && !edge_core.ContainsCtlOrCrLf(altSvc.Bytes()) {
+		ctx.SetHeader("Alt-Svc", altSvc)
+	}
+}
+
+/// Serves a static file under `staticDir` directly via `smart-http`'s zero-copy `SendFile` /
+/// `SendFileRange` fast-path (kernel `sendfile(2)` / `TransmitFile` on TCP, bounded chunked
+/// streaming on TLS/TLCP/WASI), strictly enforcing `SanitizeStaticPath` traversal guards,
+/// regular-file checks, RFC 7233 `Range` (`206`/`416`), and hardened security response headers.
+pub fun ServeStaticSendFile(
+	staticDir: String,
+	var ctx: smart_http.RequestCtx,
+	reqPath: String,
+	altSvc: String,
+) -> Bool ! edge_core.EdgeError {
+	let method = ctx.Method().AsStr()
+	if method != "GET" && method != "HEAD" {
+		ApplyStaticSecurityHeaders(var ctx, altSvc)
+		ctx.Text(405, "method not allowed")
+		return .Ok(true)
+	}
+	let cleanRel = try edge_core.SanitizeStaticPath(reqPath)
+	if staticDir.Len() == 0 {
+		ApplyStaticSecurityHeaders(var ctx, altSvc)
+		ctx.Text(404, "static directory not configured")
+		return .Ok(true)
+	}
+	let fullPath = staticDir + "/" + cleanRel
+	let meta = match fs.Stat(fullPath) {
+		.Ok(m) => m
+		.Err(_) => {
+			ApplyStaticSecurityHeaders(var ctx, altSvc)
+			ctx.Text(404, "not found")
+			return .Ok(true)
+		}
+	}
+	if !meta.isFile {
+		ApplyStaticSecurityHeaders(var ctx, altSvc)
+		ctx.Text(404, "not found")
+		return .Ok(true)
+	}
+	let mime = edge_core.GuessMimeType(cleanRel)
+	ApplyStaticSecurityHeaders(var ctx, altSvc)
+
+	let rangeHdr = (ctx.Header("Range") ?? "").Trim()
+	if rangeHdr.Len() > 0 {
+		match edge_cache.ParseByteRange(rangeHdr, meta.size) {
+			.Ok(.Some(bounds)) => {
+				let start = bounds.0
+				let endInc = bounds.1
+				let count = endInc - start + 1
+				ctx.SetHeader(
+					"Content-Range",
+					"bytes " + start.ToString() + "-" + endInc.ToString() + "/" + meta.size.ToString(),
+				)
+				match ctx.SendFileRange(206, fullPath, start, count, mime) {
+					.Ok(_) => return .Ok(true)
+					.Err(e) => return .Err(edge_core.EdgeError.New(.Io, "sendfile range failed: " + e.ToString()))
+				}
+			}
+			.Ok(.None) => {}
+			.Err(_) => {
+				ctx.SetStatus(416)
+				ctx.SetHeader("Content-Range", "bytes */" + meta.size.ToString())
+				return .Ok(true)
+			}
+		}
+	}
+	match ctx.SendFile(fullPath, mime) {
+		.Ok(_) => .Ok(true)
+		.Err(e) => .Err(edge_core.EdgeError.New(.Io, "sendfile failed: " + e.ToString()))
+	}
+}
+
+fun IsBuiltInControlPath(path: String) -> Bool {
+	path == "/healthz" || path == "/metrics" || path == "/_edge/dashboard" ||
+		path.StartsWith("/fn/") || path.StartsWith("/.well-known/acme-challenge/")
+}
+
+fun ShouldServeStaticZeroCopy(engine: EdgeEngine, cfg: edge_core.EdgeConfig, path: String) -> Bool {
+	if cfg.staticDir.Len() == 0 || IsBuiltInControlPath(path) {
+		return false
+	}
+	match engine.routes.Match(path) {
+		.Some(rule) => match rule.target {
+			.Static => true
+			_ => false
+		}
+		.None => true
+	}
+}
+
 fun ConvertEdgePatternToRadix(rule: edge_core.RouteRule) -> ?String {
 	let p = rule.pattern
 	if p.Len() == 0 || !p.StartsWith("/") {
@@ -149,12 +250,51 @@ pub fun BuildEdgeRadixRouter(engine: EdgeEngine, protocol: String) -> smart_http
 	let eng = engine
 	let proto = protocol
 	let dispatch: smart_http.HttpHandlerFn = (var ctx: smart_http.RequestCtx) => {
-		let req = RequestCtxToEdgeRequest(ctx)
+		let cfgNow = eng.configStore.Current()
+		let reqPath = ctx.Path()
 		let effProto = if ctx.IsTls() && proto == "http/1.1" {
 			"https"
 		} else {
 			proto
 		}
+		if ShouldServeStaticZeroCopy(eng, cfgNow, reqPath) {
+			eng.metrics.requestsTotal.Inc()
+			let peerIp = ExtractPeerIp(ctx.RemoteAddr())
+			if !eng.limiter.AllowAt(peerIp, resilience.MonotonicNowMs()) {
+				eng.metrics.blockedTotal.Inc()
+				ctx.SetHeader("Retry-After", "1")
+				ctx.Json(429, #"{"error":"rate limit exceeded"}"#)
+				return
+			}
+			let altSvc = if effProto != "h3" {
+				cfgNow.h3AltSvc
+			} else {
+				""
+			}
+			let rawPath = match ctx.RawTarget().IndexOf("?") {
+				.Some(qi) => ctx.RawTarget().Slice(0, qi)
+				.None => if ctx.RawTarget().Len() > 0 {
+					ctx.RawTarget()
+				} else {
+					reqPath
+				}
+			}
+			match ServeStaticSendFile(cfgNow.staticDir, var ctx, rawPath, altSvc) {
+				.Ok(_) => {}
+				.Err(e) => {
+					eng.metrics.blockedTotal.Inc()
+					ApplyStaticSecurityHeaders(var ctx, altSvc)
+					let code = if e.kind == .PathTraversalBlocked {
+						403
+					} else {
+						500
+					}
+					ctx.Text(code, e.message)
+				}
+			}
+			return
+		}
+		let req = RequestCtxToEdgeRequest(ctx)
 		let resp = eng.HandleRequestWithProto(req, effProto)
 		WriteEdgeResponseToCtx(var ctx, resp)
 	}

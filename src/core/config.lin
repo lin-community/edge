@@ -67,6 +67,7 @@ pub struct EdgeConfig {
 	pub maxKeepAliveRequests: I64 = 0
 	pub h3ListenAddr: String = ""
 	pub h3AltSvc: String = ""
+	pub memoryLimit: String = ""
 	pub serviceName: String = "edge"
 	pub upstreams: List[UpstreamPoolConfig] = []
 	pub routes: List[RouteRule] = []
@@ -109,6 +110,9 @@ def EdgeConfig {
 		if self.h3AltSvc.Len() > 0 && ContainsCtlOrCrLf(self.h3AltSvc.Bytes()) {
 			return .Err(EdgeError.New(.ConfigError, "h3AltSvc contains illegal control/CRLF characters"))
 		}
+		if self.memoryLimit.Trim().Len() > 0 && ParseMemoryLimitBytes(self.memoryLimit).IsNone() {
+			return .Err(EdgeError.New(.ConfigError, "invalid memoryLimit: " + self.memoryLimit))
+		}
 		var ui: I64 = 0
 		for ui < self.upstreams.Len() {
 			let pool = self.upstreams[ui]
@@ -144,6 +148,7 @@ pub fun ParseEdgeConfigToml(src: String) -> EdgeConfig ! EdgeError {
 	}
 	cfg.h3ListenAddr = doc.GetStringOr("http3.listen", cfg.h3ListenAddr)
 	cfg.h3AltSvc = doc.GetStringOr("http3.alt_svc", cfg.h3AltSvc)
+	cfg.memoryLimit = doc.GetStringOr("runtime.memory_limit", doc.GetStringOr("server.memory_limit", cfg.memoryLimit))
 	if let .Some(b) = doc.GetPath("security.allow_loopback_upstreams") {
 		cfg.allowLoopbackUpstreams = b.AsBoolOr(false)
 	}

@@ -1,0 +1,227 @@
+//! Zero-copy L4 TCP proxy and tunnel relay powered by `Lin 0.22.0-rc.1`
+//! `std.net.TcpStream.SpliceTo` (kernel `pipe2` + `splice(2)` on Linux with identical
+//! 64 KiB streaming fallback on macOS/Windows/FreeBSD).
+
+@file:When(BuildTarget.HAS_NET)
+
+import core.atomic
+import std.net
+import std.time
+import edge.core as edge_core
+import edge.routing as edge_routing
+
+/// Limits governing zero-copy L4 TCP proxy / tunnel relay connections.
+pub struct L4TcpProxyLimits {
+	/// Per-operation read/write timeout in milliseconds (`<= 0` disables timeout).
+	pub ioTimeoutMs: I64 = 30000
+	/// Maximum bytes relayed per direction (`< 0` = unlimited until EOF).
+	pub maxBytesPerDirection: I64 = -1
+}
+
+/// Exact transferred byte counts across both directions of a zero-copy L4 TCP relay.
+pub struct L4TcpProxyStats {
+	pub clientToUpstreamBytes: I64
+	pub upstreamToClientBytes: I64
+}
+
+/// Transfers up to `maxBytes` (`< 0` = until EOF) directly from `src` to `dst` using
+/// kernel zero-copy `std.net.TcpStream.SpliceTo`.
+pub fun SpliceTcpOneWay(var src: net.TcpStream, var dst: net.TcpStream, maxBytes: I64) -> I64 ! edge_core.EdgeError {
+	match src.SpliceTo(var dst, maxBytes) {
+		.Ok(n) => .Ok(n)
+		.Err(e) => .Err(edge_core.EdgeError.New(.Io, "L4 tcp splice failed: " + e.ToString()))
+	}
+}
+
+/// Relays raw TCP traffic bidirectionally between `client` and `upstream` using kernel
+/// zero-copy `std.net.TcpStream.SpliceTo` with TCP half-close propagation (`Shutdown(.Write)`).
+@When(BuildTarget.HAS_THREADS)
+pub fun SpliceTcpBidirectional(
+	var client: net.TcpStream,
+	var upstream: net.TcpStream,
+	limits: L4TcpProxyLimits,
+) -> L4TcpProxyStats ! edge_core.EdgeError {
+	_ = client.SetNoDelay(true)
+	_ = upstream.SetNoDelay(true)
+	if limits.ioTimeoutMs > 0 {
+		let dur = time.Duration.FromMillis(limits.ioTimeoutMs)
+		client.SetReadTimeout(dur)
+		client.SetWriteTimeout(dur)
+		upstream.SetReadTimeout(dur)
+		upstream.SetWriteTimeout(dur)
+	}
+
+	let maxDir = limits.maxBytesPerDirection
+	let c2uCh = Channel[Result[I64, edge_core.EdgeError]].New(1)
+	let u2cCh = Channel[Result[I64, edge_core.EdgeError]].New(1)
+
+	let cIn = client
+	let uOut = upstream
+	_ = spawn {
+		var src = cIn
+		var dst = uOut
+		let res = SpliceTcpOneWay(var src, var dst, maxDir)
+		_ = dst.Shutdown(.Write)
+		_ = c2uCh.TrySend(res)
+	}
+
+	let uIn = upstream
+	let cOut = client
+	_ = spawn {
+		var src = uIn
+		var dst = cOut
+		let res = SpliceTcpOneWay(var src, var dst, maxDir)
+		_ = dst.Shutdown(.Write)
+		_ = u2cCh.TrySend(res)
+	}
+
+	let r1 = <-c2uCh ?? .Err(edge_core.EdgeError.New(.Io, "L4 c2u splice channel closed"))
+	let r2 = <-u2cCh ?? .Err(edge_core.EdgeError.New(.Io, "L4 u2c splice channel closed"))
+
+	let c2uBytes = match r1 {
+		.Ok(n) => n
+		.Err(e) => return .Err(e)
+	}
+	let u2cBytes = match r2 {
+		.Ok(n) => n
+		.Err(e) => return .Err(e)
+	}
+	.Ok(L4TcpProxyStats{ clientToUpstreamBytes: c2uBytes; upstreamToClientBytes: u2cBytes })
+}
+
+/// Selects a healthy SSRF-validated upstream target from `pool`, dials TCP, and relays
+/// `client` <-> `upstream` bidirectionally via zero-copy `TcpStream.SpliceTo`.
+@When(BuildTarget.HAS_THREADS)
+pub fun ProxyL4TcpToUpstreamPool(
+	var client: net.TcpStream,
+	pool: edge_routing.UpstreamPool,
+	limits: L4TcpProxyLimits,
+) -> L4TcpProxyStats ! edge_core.EdgeError {
+	let picked = match pool.PickNodeTarget() {
+		.Some(p) => p
+		.None => return .Err(edge_core.EdgeError.New(.UpstreamError, "no healthy L4 upstream targets"))
+	}
+	try edge_core.ValidateUpstreamHost(picked.0, pool.AllowLoopback())
+	let addrStr = picked.1
+	let addr = match net.SocketAddr.Parse(addrStr) {
+		.Some(a) => a
+		.None => {
+			pool.FinishNodeTarget(addrStr, false)
+			return .Err(edge_core.EdgeError.New(.UpstreamError, "invalid L4 upstream addr: " + addrStr))
+		}
+	}
+	var upConn = match net.TcpStream.Connect(addr) {
+		.Ok(s) => s
+		.Err(e) => {
+			pool.FinishNodeTarget(addrStr, false)
+			return .Err(edge_core.EdgeError.New(.UpstreamError, "L4 upstream connect failed: " + e.ToString()))
+		}
+	}
+	defer upConn.Close()
+	match SpliceTcpBidirectional(var client, var upConn, limits) {
+		.Ok(stats) => {
+			pool.FinishNodeTarget(addrStr, true)
+			.Ok(stats)
+		}
+		.Err(e) => {
+			pool.FinishNodeTarget(addrStr, false)
+			.Err(e)
+		}
+	}
+}
+
+/// Standalone zero-copy L4 TCP proxy listener relaying accepted connections into an `UpstreamPool`
+/// via `std.net.TcpStream.SpliceTo`.
+@When(BuildTarget.HAS_THREADS)
+pub struct L4TcpProxyServer {
+	listener: net.TcpListener
+	pool: edge_routing.UpstreamPool
+	limits: L4TcpProxyLimits
+	port: U16
+	stopped: ^atomic.Bool
+	relayedBytes: ^atomic.I64
+	handledConns: ^atomic.I64
+}
+
+@When(BuildTarget.HAS_THREADS)
+def L4TcpProxyServer {
+	/// Binds a zero-copy L4 TCP proxy listener on `listenAddr` (pass `:0` for an ephemeral port).
+	pub fun Bind(
+		listenAddr: String,
+		pool: edge_routing.UpstreamPool,
+		limits: L4TcpProxyLimits,
+	) -> L4TcpProxyServer ! edge_core.EdgeError {
+		let addr = match net.SocketAddr.Parse(listenAddr) {
+			.Some(a) => a
+			.None => return .Err(edge_core.EdgeError.New(.ConfigError, "invalid L4 listenAddr: " + listenAddr))
+		}
+		let ln = match net.TcpListener.Listen(addr) {
+			.Ok(l) => l
+			.Err(e) => return .Err(edge_core.EdgeError.New(.Io, "L4 listen failed: " + e.ToString()))
+		}
+		.Ok(L4TcpProxyServer{
+			listener: ln
+			pool: pool
+			limits: limits
+			port: ln.Port()
+			stopped: box atomic.Bool.New(false)
+			relayedBytes: box atomic.I64.New(0)
+			handledConns: box atomic.I64.New(0)
+		})
+	}
+
+	pub fun Port(self) -> U16 {
+		self.port
+	}
+
+	pub fun TotalRelayedBytes(self) -> I64 {
+		(*self.relayedBytes).Load()
+	}
+
+	pub fun HandledConnections(self) -> I64 {
+		(*self.handledConns).Load()
+	}
+
+	/// Starts accepting and zero-copy splicing TCP connections in a background coroutine.
+	pub fun StartBackground(self) {
+		let srv = self
+		_ = spawn { srv.ServeLoop() }
+	}
+
+	/// Accepts and splices TCP connections until `Shutdown()` is called.
+	pub fun ServeLoop(self) {
+		for !(*self.stopped).Load() {
+			match self.listener.Accept() {
+				.Ok(conn) => {
+					if (*self.stopped).Load() {
+						var c = conn
+						c.Close()
+						break
+					}
+					let srv = self
+					_ = spawn {
+						var cli = conn
+						defer cli.Close()
+						if let .Ok(st) = ProxyL4TcpToUpstreamPool(var cli, srv.pool, srv.limits) {
+							_ = (*srv.relayedBytes).FetchAdd(st.clientToUpstreamBytes + st.upstreamToClientBytes)
+							_ = (*srv.handledConns).FetchAdd(1)
+						}
+					}
+				}
+				.Err(_) => {
+					if (*self.stopped).Load() {
+						break
+					}
+					time.SleepMillis(2)
+				}
+			}
+		}
+	}
+
+	/// Stops accepting new connections and closes the listening socket.
+	pub fun Shutdown(self) {
+		(*self.stopped).Store(true)
+		var ln = self.listener
+		ln.Close()
+	}
+}

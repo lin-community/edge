@@ -14,8 +14,10 @@
 
 // --- core ---
 pub import edge.core {
+	ApplyMemoryLimit
 	BalancePolicy
 	ConfigStore
+	CurrentMemoryLimit
 	DEFAULT_MAX_BODY_BYTES
 	DEFAULT_MAX_GRPC_FRAME_BYTES
 	DEFAULT_STREAM_THRESHOLD_BYTES
@@ -30,8 +32,10 @@ pub import edge.core {
 	MAX_HEADER_LINE_BYTES
 	MAX_KEEPALIVE_REQUESTS
 	MAX_REQUEST_LINE_BYTES
+	MEMORY_LIMIT_UNLIMITED
 	ParseEdgeConfigToml
 	ParseHttp1Request
+	ParseMemoryLimitBytes
 	ParsedHttp1
 	RouteMatchKind
 	RouteRule
@@ -115,12 +119,20 @@ pub import edge.proxy {
 }
 
 @When(BuildTarget.HAS_NET)
-pub import edge.proxy { ForwardGrpcToUpstreamPool }
+pub import edge.proxy {
+	ForwardGrpcToUpstreamPool
+	L4TcpProxyLimits
+	L4TcpProxyStats
+	SpliceTcpOneWay
+}
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 pub import edge.proxy {
+	L4TcpProxyServer
+	ProxyL4TcpToUpstreamPool
 	ProxyWebSocketOverTcp
 	ProxyWebSocketOverTls
+	SpliceTcpBidirectional
 	StreamForwardTcpToUpstream
 	StreamForwardTlsToUpstream
 }
@@ -162,6 +174,7 @@ pub import edge.server {
 	BuildEdgeRadixRouter
 	EdgeEngine
 	RequestCtxToEdgeRequest
+	ServeStaticSendFile
 	SmartEdgeHandler
 	WriteEdgeResponseToCtx
 }
