@@ -1,10 +1,10 @@
-//! 2-tier CDN cache (L1 bounded-byte memory LRU + L2 `storage-kit` CRC32C-verified page store)
+//! 2-tier CDN cache (L1 bounded-byte memory LRU + L2 `storage` CRC32C-verified page store)
 //! with `ETag`/`304`, `Range` (`206`/`416`), `Vary`, `Cache-Control`, and concurrent `SingleflightGroup`.
 
 import std.strings
 import std.time
-import storage_kit
-import lin_edge.core as edge_core
+import storage
+import edge.core as edge_core
 
 const L2_PAGE_SIZE: I64 = 4096
 const L2_MAX_PAYLOAD_PER_PAGE: I64 = 4088 // [len:4][crc32c:4][payload<=4088]
@@ -32,9 +32,9 @@ pub struct CacheStats {
 	pub entryCount: I64
 }
 
-/// Computes a deterministic weak ETag `"W/\"<crc32c_hex>-<len>\""` using `storage_kit.Crc32c`.
+/// Computes a deterministic weak ETag `"W/\"<crc32c_hex>-<len>\""` using `storage.Crc32c`.
 pub fun ComputeWeakEtag(body: Slice[U8]) -> String {
-	let crc = storage_kit.Crc32c(body)
+	let crc = storage.Crc32c(body)
 	let hexChars = "0123456789abcdef"
 	let sb = StringBuilder.WithCapacity(24)
 	sb.Append("W/\"")
@@ -149,8 +149,8 @@ struct CdnCacheState {
 	entries: Map[String, CachedEntry]
 	l2Index: Map[String, L2Meta]
 	l2FreePages: List[I64]
-	l2Io: storage_kit.MemPageIo
-	l2Pool: storage_kit.PageCache[storage_kit.MemPageIo]
+	l2Io: storage.MemPageIo
+	l2Pool: storage.PageCache[storage.MemPageIo]
 	l2Scratch: List[U8]
 	l1Hits: I64
 	l2Hits: I64
@@ -159,7 +159,7 @@ struct CdnCacheState {
 	evictions: I64
 }
 
-/// Thread-safe 2-tier CDN cache backed by L1 LRU memory and L2 `storage_kit` CRC32C pages.
+/// Thread-safe 2-tier CDN cache backed by L1 LRU memory and L2 `storage` CRC32C pages.
 pub struct CdnCache {
 	state: ^CdnCacheState
 	lock: edge_core.EdgeLock
@@ -168,16 +168,16 @@ pub struct CdnCache {
 def CdnCache {
 	pub fun New(maxBytes: I64) -> CdnCache ! edge_core.EdgeError {
 		let cap = if maxBytes < 4096 { 4096 } else { maxBytes }
-		let memIo = match storage_kit.MemPageIo.New(L2_PAGE_SIZE) {
+		let memIo = match storage.MemPageIo.New(L2_PAGE_SIZE) {
 			.Ok(m) => m
 			.Err(e) => return .Err(edge_core.EdgeError.New(.CacheError, e.ToString()))
 		}
-		let pool = match storage_kit.PageCache.New(memIo, L2_MAX_ENTRIES) {
+		let pool = match storage.PageCache.New(memIo, L2_MAX_ENTRIES) {
 			.Ok(p) => p
 			.Err(e) => return .Err(edge_core.EdgeError.New(.CacheError, e.ToString()))
 		}
 		let scratch = List[U8].WithCapacity(L2_PAGE_SIZE)
-		storage_kit.EnsureListLen(scratch, L2_PAGE_SIZE)
+		storage.EnsureListLen(scratch, L2_PAGE_SIZE)
 		.Ok(CdnCache{
 			state: box CdnCacheState{
 				maxBytes: cap
@@ -224,7 +224,7 @@ def CdnCache {
 		.None
 	}
 
-	fun AcquireL2PageLocked(st: ^CdnCacheState, existingPageId: I64, nowMs: I64) -> ?storage_kit.PageHandle {
+	fun AcquireL2PageLocked(st: ^CdnCacheState, existingPageId: I64, nowMs: I64) -> ?storage.PageHandle {
 		if existingPageId >= 0 {
 			return match (*st).l2Pool.FetchPage(existingPageId) {
 				.Ok(h) => .Some(h)
@@ -280,14 +280,14 @@ def CdnCache {
 	}
 
 	/// Stores a cacheable entry into L1 LRU and (when payload <= 4088B) persists a CRC32C-verified
-	/// copy into L2 `storage_kit.PageCache`.
+	/// copy into L2 `storage.PageCache`.
 	pub fun Put(self, key: String, status: I64, contentType: String, body: List[U8], ttlSec: I64, nowMs: I64) {
 		if ttlSec <= 0 {
 			return
 		}
 		let n = body.Len()
 		let etag = ComputeWeakEtag(body.AsSlice())
-		let crc = storage_kit.Crc32c(body.AsSlice())
+		let crc = storage.Crc32c(body.AsSlice())
 
 		self.lock.Lock()
 		defer self.lock.Unlock()
@@ -304,7 +304,7 @@ def CdnCache {
 				break
 			}
 		}
-		// Persist small/medium objects to bounded L2 `storage-kit` 4KB page cache (reusing pages).
+		// Persist small/medium objects to bounded L2 `storage` 4KB page cache (reusing pages).
 		(*st).tick += 1
 		let accessTick = (*st).tick
 		var existingL2Page: I64 = -1
@@ -315,8 +315,8 @@ def CdnCache {
 		if n <= L2_MAX_PAYLOAD_PER_PAGE {
 			if let .Some(h) = CdnCache.AcquireL2PageLocked(st, existingL2Page, nowMs) {
 				let frameBuf = List[U8].WithCapacity(8 + n)
-				storage_kit.AppendU32LE(frameBuf, n as U32)
-				storage_kit.AppendU32LE(frameBuf, crc)
+				storage.AppendU32LE(frameBuf, n as U32)
+				storage.AppendU32LE(frameBuf, crc)
 				frameBuf.AppendSlice(body.AsSlice())
 				match (*st).l2Pool.WriteFrameAt(h.frameId, 0, frameBuf.AsSlice()) {
 					.Ok(_) => {
@@ -362,7 +362,7 @@ def CdnCache {
 		(*st).currentBytes += n
 	}
 
-	/// Looks up `key` in L1, falling back to L2 `storage_kit` page store with mandatory CRC32C
+	/// Looks up `key` in L1, falling back to L2 `storage` page store with mandatory CRC32C
 	/// verification (any 1-byte L2 tamper is detected, counted, evicted, and returned as miss).
 	pub fun Get(self, key: String, nowMs: I64) -> ?CachedEntry {
 		self.lock.Lock()
@@ -393,8 +393,8 @@ def CdnCache {
 			match (*st).l2Io.ReadPageInto(meta.pageId, (*st).l2Scratch) {
 				.Ok(_) => {
 					let raw = (*st).l2Scratch.AsSlice()
-					let storedLen = storage_kit.ReadU32LE(raw, 0) as I64
-					let storedCrc = storage_kit.ReadU32LE(raw, 4)
+					let storedLen = storage.ReadU32LE(raw, 0) as I64
+					let storedCrc = storage.ReadU32LE(raw, 4)
 					if storedLen != meta.payloadLen || storedLen < 0 ||
 							storedLen > L2_MAX_PAYLOAD_PER_PAGE || storedCrc != meta.crc32c {
 						(*st).l2CorruptDetected += 1
@@ -404,7 +404,7 @@ def CdnCache {
 						return .None
 					}
 					let payloadSlice = raw[8..8 + storedLen]
-					let actualCrc = storage_kit.Crc32c(payloadSlice)
+					let actualCrc = storage.Crc32c(payloadSlice)
 					if actualCrc != meta.crc32c {
 						(*st).l2CorruptDetected += 1
 						_ = (*st).l2Index.Delete(key)

@@ -1,4 +1,4 @@
-//! Declarative `lin-edge.toml` configuration parser (powered by `lin-community/toml`)
+//! Declarative `edge.toml` configuration parser (powered by `lin-community/toml`)
 //! and thread-safe atomic runtime hot-reload store (`ConfigStore`).
 
 import std.strings
@@ -47,7 +47,7 @@ pub struct UpstreamPoolConfig {
 	pub targets: List[UpstreamTarget]
 }
 
-/// Top-level `lin-edge` configuration model.
+/// Top-level `edge` configuration model.
 pub struct EdgeConfig {
 	pub listenAddr: String = "127.0.0.1:8080"
 	pub staticDir: String = ""
@@ -67,7 +67,7 @@ pub struct EdgeConfig {
 	pub maxKeepAliveRequests: I64 = 0
 	pub h3ListenAddr: String = ""
 	pub h3AltSvc: String = ""
-	pub serviceName: String = "lin-edge"
+	pub serviceName: String = "edge"
 	pub upstreams: List[UpstreamPoolConfig] = []
 	pub routes: List[RouteRule] = []
 }
@@ -130,7 +130,7 @@ def EdgeConfig {
 	}
 }
 
-/// Parses declarative `lin-edge.toml` text into a validated `EdgeConfig`.
+/// Parses declarative `edge.toml` text into a validated `EdgeConfig`.
 pub fun ParseEdgeConfigToml(src: String) -> EdgeConfig ! EdgeError {
 	let doc = match toml.Parse(src) {
 		.Ok(v) => v

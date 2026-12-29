@@ -4,8 +4,8 @@
 
 import smart_http
 import std.strings
-import lin_edge.core as edge_core
-import lin_edge.proxy as edge_proxy
+import edge.core as edge_core
+import edge.proxy as edge_proxy
 
 import smart_socket
 
@@ -50,7 +50,7 @@ pub fun BuildEdgeHttpServerConfig(cfg: edge_core.EdgeConfig) -> smart_http.HttpS
 	var sc = smart_http.HttpServerConfig.Default()
 	sc.limits = BuildEdgeHttpLimits(cfg)
 	sc.maxKeepAliveRequests = cfg.maxKeepAliveRequests
-	sc.serverHeader = "lin-edge/0.3"
+	sc.serverHeader = "edge/0.3"
 	sc.ctxPoolCap = 256
 	sc.noDelay = true
 	sc
@@ -142,7 +142,7 @@ fun ConvertEdgePatternToRadix(rule: edge_core.RouteRule) -> ?String {
 	}
 }
 
-/// Builds a compiled zero-alloc `smart_http.RadixRouter` covering `lin-edge` control-plane
+/// Builds a compiled zero-alloc `smart_http.RadixRouter` covering `edge` control-plane
 /// endpoints (`/healthz`, `/metrics`, `/_edge/dashboard`, `/fn/:name`, `/.well-known/acme-challenge/:token`),
 /// configured exact/prefix routes, and a full `EdgeEngine` fallback dispatcher.
 pub fun BuildEdgeRadixRouter(engine: EdgeEngine, protocol: String) -> smart_http.RadixRouter {
@@ -248,7 +248,7 @@ struct StreamReqState {
 	rejected413: Bool
 }
 
-/// High-performance `lin-edge` L7 server backed directly by `lin-community/smart-http`
+/// High-performance `edge` L7 server backed directly by `lin-community/smart-http`
 /// (`SmartHttpServer` + `RadixRouter` + `RequestCtxPool` + `SwitchableProtocol` / `Hijack` +
 /// optional TLS 1.3/mTLS & GM/T 0024 SM2 dual-cert TLCP).
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)

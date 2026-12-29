@@ -9,12 +9,12 @@ import std.fs
 import std.net
 import std.strings
 import std.time
-import lin_edge.cache as edge_cache
-import lin_edge.core as edge_core
-import lin_edge.ops as edge_ops
-import lin_edge.proxy as edge_proxy
-import lin_edge.routing as edge_routing
-import lin_edge.tls as edge_tls
+import edge.cache as edge_cache
+import edge.core as edge_core
+import edge.ops as edge_ops
+import edge.proxy as edge_proxy
+import edge.routing as edge_routing
+import edge.tls as edge_tls
 
 /// Maximum Keep-Alive requests handled sequentially on a single TCP connection.
 
@@ -144,7 +144,7 @@ def EdgeEngine {
 
 		// 1. Built-in health, ACME HTTP-01, Prometheus /metrics, and loom-ui /_edge/dashboard.
 		if req.path == "/healthz" {
-			let r = edge_core.EdgeResponse.Json(200, #"{"status":"ok","service":"lin-edge"}"#)
+			let r = edge_core.EdgeResponse.Json(200, #"{"status":"ok","service":"edge"}"#)
 			if cfg.h3AltSvc.Len() > 0 && protocol != "h3" {
 				r.headers.Set("Alt-Svc", cfg.h3AltSvc)
 			}

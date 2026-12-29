@@ -7,7 +7,7 @@
 import core.atomic
 import otel
 import std.strings
-import lin_edge.core as edge_core
+import edge.core as edge_core
 
 /// Bounded set of allowed HTTP method tokens for low-cardinality span names/attributes.
 fun SafeMethodLabel(method: String) -> String {
@@ -59,12 +59,12 @@ def EdgeTracer {
 		let name = if serviceName.Len() > 0 {
 			serviceName
 		} else {
-			"lin-edge"
+			"edge"
 		}
 		let mem = otel.MemorySpanExporter.New()
 		let res = otel.Resource.New(name).WithServiceVersion("0.3.0")
 		let provider = otel.TracerProvider.New(res).WithMemoryExporter(mem)
-		let tracer = provider.TracerWithVersion("lin-edge", "0.3.0")
+		let tracer = provider.TracerWithVersion("edge", "0.3.0")
 		EdgeTracer{
 			provider: provider
 			tracer: tracer
@@ -88,7 +88,7 @@ def EdgeTracer {
 		let attrs: List[otel.Attribute] = [
 			otel.Attribute.Str("http.request.method", safeMethod),
 			otel.Attribute.Str("http.route", safeRoute),
-			otel.Attribute.Str("lin_edge.protocol", safeProto),
+			otel.Attribute.Str("edge.protocol", safeProto),
 		]
 		let opts = otel.SpanOptions.Default().WithKind(.Server).WithAttributes(attrs)
 		let spanName = safeMethod + " " + safeRoute
@@ -133,11 +133,11 @@ def EdgeTracer {
 		let safeRetries = if retries < 0 { 0 } else { retries }
 		let attrs: List[otel.Attribute] = [
 			otel.Attribute.Int("http.response.status_code", status),
-			otel.Attribute.Str("lin_edge.cache.status", boundedCache),
-			otel.Attribute.Int("lin_edge.upstream.retries", safeRetries),
+			otel.Attribute.Str("edge.cache.status", boundedCache),
+			otel.Attribute.Int("edge.upstream.retries", safeRetries),
 		]
 		if upstreamPool.Len() > 0 && upstreamPool.Len() <= 64 {
-			attrs.Push(otel.Attribute.Str("lin_edge.upstream.pool", upstreamPool))
+			attrs.Push(otel.Attribute.Str("edge.upstream.pool", upstreamPool))
 		}
 		trace.span.SetAttributes(attrs)
 		if status >= 500 {

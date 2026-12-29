@@ -5,7 +5,7 @@ import brotli
 import gzip
 import std.strings
 import zstd_pure
-import lin_edge.core as edge_core
+import edge.core as edge_core
 
 /// Negotiated compression algorithm.
 pub enum ContentEncoding {

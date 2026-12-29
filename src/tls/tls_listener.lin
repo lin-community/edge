@@ -8,13 +8,13 @@ import std.net
 import std.time
 import tlcp
 import tls
-import lin_edge.core as edge_core
-import lin_edge.ops as edge_ops
-import lin_edge.proxy as edge_proxy
-import lin_edge.routing as edge_routing
+import edge.core as edge_core
+import edge.ops as edge_ops
+import edge.proxy as edge_proxy
+import edge.routing as edge_routing
 
-/// Decoupled engine hooks passed into `Tls13Listener` and `TlcpListener` so `lin_edge.tls`
-/// never depends on `lin_edge.server` (strictly acyclic DAG).
+/// Decoupled engine hooks passed into `Tls13Listener` and `TlcpListener` so `edge.tls`
+/// never depends on `edge.server` (strictly acyclic DAG).
 pub struct TlsEngineHooks {
 	pub certs: CertManager
 	pub configStore: edge_core.ConfigStore

@@ -2,7 +2,7 @@
 
 import std.strings
 
-/// Structured error categories for `lin-edge`.
+/// Structured error categories for `edge`.
 pub enum EdgeErrorKind {
 	BadRequest
 	SmugglingBlocked
@@ -35,7 +35,7 @@ def EdgeErrorKind: ToString {
 	}
 }
 
-/// Structured error returned by `lin-edge` parsers, guards, and runtime subsystems.
+/// Structured error returned by `edge` parsers, guards, and runtime subsystems.
 pub struct EdgeError {
 	pub kind: EdgeErrorKind
 	pub message: String
@@ -49,7 +49,7 @@ def EdgeError {
 
 def EdgeError: ToString {
 	pub fun ToString(self) -> String {
-		"lin-edge: " + self.kind.ToString() + ": " + self.message
+		"edge: " + self.kind.ToString() + ": " + self.message
 	}
 }
 
@@ -94,7 +94,7 @@ def EdgeRequest {
 	}
 }
 
-/// HTTP/1.1 response emitted by `lin-edge` handlers, CDN cache, static server, or reverse proxy.
+/// HTTP/1.1 response emitted by `edge` handlers, CDN cache, static server, or reverse proxy.
 pub struct EdgeResponse {
 	pub status: I64
 	pub reason: String
@@ -293,7 +293,7 @@ def EdgeLock {
 	pub fun Unlock(self) {}
 }
 
-/// Default request body size threshold above which `lin-edge` switches to constant-memory streaming.
+/// Default request body size threshold above which `edge` switches to constant-memory streaming.
 pub const DEFAULT_STREAM_THRESHOLD_BYTES: I64 = 262_144
 
 /// Default hard cap on individual gRPC frame payloads (4 MiB).

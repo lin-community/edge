@@ -10,8 +10,8 @@ import std.net
 import std.strings
 import std.time
 import tls
-import lin_edge.core as edge_core
-import lin_edge.routing as edge_routing
+import edge.core as edge_core
+import edge.routing as edge_routing
 
 /// Default body size threshold (256 KiB) above which requests/responses take the zero-buffer streaming path.
 
@@ -279,7 +279,7 @@ fun BuildStreamingUpstreamHead(
 	sb.Append(xff)
 	sb.Append("\r\nX-Forwarded-Proto: ")
 	sb.Append(proto)
-	sb.Append("\r\nVia: 1.1 lin-edge\r\n")
+	sb.Append("\r\nVia: 1.1 edge\r\n")
 	if head.hasContentLength {
 		sb.Append("Content-Length: ")
 		sb.Append(head.contentLength.ToString())

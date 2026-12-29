@@ -5,8 +5,8 @@ import bytes
 import std.net
 import std.strings
 import std.time
-import lin_edge.core as edge_core
-import lin_edge.routing as edge_routing
+import edge.core as edge_core
+import edge.routing as edge_routing
 
 /// Default hard cap on a single 5-byte length-prefixed gRPC frame payload (4 MiB).
 
@@ -138,7 +138,7 @@ pub fun BuildGrpcUpstreamRequestBytes(
 	sb.Append(xff)
 	sb.Append("\r\nX-Forwarded-Proto: ")
 	sb.Append(proto)
-	sb.Append("\r\nVia: 2.0 lin-edge\r\n")
+	sb.Append("\r\nVia: 2.0 edge\r\n")
 	sb.Append("Content-Length: ")
 	sb.Append(req.body.Len().ToString())
 	sb.Append("\r\n\r\n")

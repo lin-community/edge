@@ -1,24 +1,24 @@
-//! `lin-edge` root facade re-exporting core, cache, routing, proxy, TLS, ops, and server APIs.
+//! `edge` root facade re-exporting core, cache, routing, proxy, TLS, ops, and server APIs.
 //!
 //! Submodules (strict acyclic DAG):
-//! - `lin_edge.core`: HTTP/1.1 request/response types, TOML `ConfigStore`, anti-smuggling/SSRF/path security
-//! - `lin_edge.cache`: 2-tier LRU CDN cache, Singleflight, gzip/brotli/zstd compression (hot-core cohesive)
-//! - `lin_edge.routing`: radix/wildcard router, upstream pool, Nacos/etcd discovery (`UpstreamWatcher` trait), `lin-fn`
-//! - `lin_edge.proxy`: constant-memory streaming proxy, WebSocket proxy, gRPC/h2c proxy
-//! - `lin_edge.ops`: OpenTelemetry W3C tracing, Prometheus metrics, `loom-ui` dashboard
-//! - `lin_edge.tls`: ACME HTTP-01 store, `CertManager`, native TLS 1.3 (+mTLS) & GM TLCP 1.1 listeners
-//! - `lin_edge.server`: `EdgeEngine`, `EdgeServer`, `EdgeTlsServer`, `EdgeTlcpServer`
+//! - `edge.core`: HTTP/1.1 request/response types, TOML `ConfigStore`, anti-smuggling/SSRF/path security
+//! - `edge.cache`: 2-tier LRU CDN cache, Singleflight, gzip/brotli/zstd compression (hot-core cohesive)
+//! - `edge.routing`: radix/wildcard router, upstream pool, Nacos/etcd discovery (`UpstreamWatcher` trait), `lin-fn`
+//! - `edge.proxy`: constant-memory streaming proxy, WebSocket proxy, gRPC/h2c proxy
+//! - `edge.ops`: OpenTelemetry W3C tracing, Prometheus metrics, `loom-ui` dashboard
+//! - `edge.tls`: ACME HTTP-01 store, `CertManager`, native TLS 1.3 (+mTLS) & GM TLCP 1.1 listeners
+//! - `edge.server`: `EdgeEngine`, `EdgeServer`, `EdgeTlsServer`, `EdgeTlcpServer`
 //!
-//! Note: The `UpstreamWatcher` trait is exported directly from `lin_edge.routing`.
+//! Note: The `UpstreamWatcher` trait is exported directly from `edge.routing`.
 
 import etcd
-import lin_edge.cache as edge_cache
-import lin_edge.core as edge_core
-import lin_edge.ops as edge_ops
-import lin_edge.proxy as edge_proxy
-import lin_edge.routing as edge_routing
-import lin_edge.server as edge_server
-import lin_edge.tls as edge_tls
+import edge.cache as edge_cache
+import edge.core as edge_core
+import edge.ops as edge_ops
+import edge.proxy as edge_proxy
+import edge.routing as edge_routing
+import edge.server as edge_server
+import edge.tls as edge_tls
 import loom_ui
 import nacos
 import quic

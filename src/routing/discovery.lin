@@ -6,7 +6,7 @@ import etcd
 import nacos
 import std.strings
 import std.time
-import lin_edge.core as edge_core
+import edge.core as edge_core
 
 /// Dependency-inversion contract for pluggable dynamic upstream service discovery backends.
 pub trait UpstreamWatcher {
@@ -17,7 +17,7 @@ pub trait UpstreamWatcher {
 	fun FetchTargets(self) -> List[edge_core.UpstreamTarget] ! edge_core.EdgeError
 }
 
-/// Maps `nacos.ServiceInstance` records into `lin-edge` `UpstreamTarget`s, filtering out
+/// Maps `nacos.ServiceInstance` records into `edge` `UpstreamTarget`s, filtering out
 /// unhealthy or zero-weight instances and clamping weight to `1..1000`.
 pub fun MapNacosInstancesToTargets(instances: List[nacos.ServiceInstance]) -> List[edge_core.UpstreamTarget] ! edge_core.EdgeError {
 	let out: List[edge_core.UpstreamTarget] = []

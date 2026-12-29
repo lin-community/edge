@@ -6,7 +6,7 @@
 
 import quic
 import std.strings
-import lin_edge.core as edge_core
+import edge.core as edge_core
 
 /// Builds an RFC 7838 / RFC 9114 `Alt-Svc` header value (e.g. `h3=":443"; ma=86400`).
 pub fun BuildAltSvcHeader(port: I64, maxAgeSec: I64) -> String {
@@ -109,7 +109,7 @@ pub fun DispatchH3Request(
 	EdgeResponseToH3Response(req.streamId, edgeResp)
 }
 
-/// Decoupled engine hooks passed into `H3Listener` so `lin_edge.tls` never imports `lin_edge.server`.
+/// Decoupled engine hooks passed into `H3Listener` so `edge.tls` never imports `edge.server`.
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 pub struct H3EngineHooks {
 	pub handleRequest: (edge_core.EdgeRequest, String) -> edge_core.EdgeResponse

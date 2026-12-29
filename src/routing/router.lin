@@ -1,7 +1,7 @@
 //! Fast zero-allocation HTTP route table supporting exact, longest-prefix, and wildcard matching.
 
 import std.strings
-import lin_edge.core as edge_core
+import edge.core as edge_core
 
 /// Compiled route table for fast O(1) exact and longest-prefix matching.
 pub struct RouteTable {

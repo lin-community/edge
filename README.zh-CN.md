@@ -1,6 +1,6 @@
 [English](README.md) | 简体中文
 
-# lin-edge
+# edge
 
 **纯 Lin 一体化边缘代理（`v0.3.0`），深度集成 `smart-http` 高性能 L7 接入与压缩基数树路由核心、`quic` HTTP/3 与 `Alt-Svc`、原生 TLS 1.3（含双向 mTLS）与已实测验证的国密 GM/T 0024 SM2 双证书 TLCP 1.1、WebSocket/gRPC/流式反向代理、Nacos / etcd 动态上游发现、OpenTelemetry W3C 链路追踪、二级 CDN 与并发 Singleflight、`gzip` / `brotli` / `zstd` 内容协商、`lin-fn` 边缘函数、零 CDN `svg` / `icons` / `chart` / `loom-ui` 运维大盘与 Prometheus 指标。**
 
@@ -13,17 +13,17 @@
 
 ```toml
 [dependencies]
-lin_edge = { pkg = "lin-community/lin-edge", version = "0.3.0" }
+edge = { pkg = "lin-community/edge", version = "0.3.0" }
 ```
 
 ## 架构与分层目录结构（`src/` 无环 DAG）
 
 ```text
-lin-edge/
-├── cmd/lin-edge/main.lin        # 独立 CLI（默认 smart-http 引擎，支持 TLS 1.3/mTLS 与 H3/Alt-Svc）
+edge/
+├── cmd/edge/main.lin        # 独立 CLI（默认 smart-http 引擎，支持 TLS 1.3/mTLS 与 H3/Alt-Svc）
 └── src/
-    ├── lin_edge.lin             # 根门面（目标无关核心 API）
-    ├── lin_edge_net.lin         # 网络门面（HAS_NET && HAS_THREADS）
+    ├── edge.lin             # 根门面（目标无关核心 API）
+    ├── edge_net.lin         # 网络门面（HAS_NET && HAS_THREADS）
     ├── core/                    # config.lin, security.lin, types.lin
     ├── cache/                   # cdn_cache.lin, compress.lin
     ├── tls/                     # acme_tls.lin, tls_listener.lin, h3_listener.lin
@@ -40,7 +40,7 @@ lin-edge/
 | 零信任 HTTP/1.1 与安全防线 | `src/core/security.lin` | 防走私 HTTP/1.1 解析器（`CL.CL` / `CL.TE` / `TE.CL` / 混淆 TE / obs-fold / CTL 与 NUL）、路径穿越规范化拦截（`..` / `%2e%2e` / `%252e%252e` / `\` / NUL）、SSRF 上游主机校验（RFC1918、回环、`169.254.169.254`、十/八/十六进制 IPv4、`::1`、`::ffff:127.0.0.1`、`fc00::/7`、`fe80::/10`） |
 | 动态 TOML 配置 | `src/core/config.lin` | 基于 `lin-community/toml` 的 `ParseEdgeConfigToml`（支持 `server.max_keepalive_requests`、`http3.listen`、`http3.alt_svc`）与线程安全原子热重载 `ConfigStore.ReloadToml` |
 | L7 路由表 | `src/routing/router.lin` | 零分配精确 / 最长前缀 / 通配符 `*` 路由分发至静态目录、上游集群或 `lin-fn` 函数 |
-| 二级 CDN 与 Singleflight | `src/cache/cdn_cache.lin` | 有界 L1 LRU（`ETag`/`304`、`Range` `206`/`416`、`Cache-Control`）、基于 `storage-kit` 4KB `PageCache` 与 CRC32C 篡改检测的 L2 缓存、并发 `SingleflightGroup` 回源合并 |
+| 二级 CDN 与 Singleflight | `src/cache/cdn_cache.lin` | 有界 L1 LRU（`ETag`/`304`、`Range` `206`/`416`、`Cache-Control`）、基于 `storage` 4KB `PageCache` 与 CRC32C 篡改检测的 L2 缓存、并发 `SingleflightGroup` 回源合并 |
 | 内容压缩协商 | `src/cache/compress.lin` | 遵循 `Accept-Encoding` q 权重的 `zstd`（`zstd-pure`）/ `br`（`brotli`）/ `gzip` 编解码与 `Vary: Accept-Encoding` |
 | ACME 与 TLS 1.3 / 国密 TLCP | `src/tls/acme_tls.lin`, `src/tls/tls_listener.lin` | HTTP-01 挑战存储 + 原生 TLS 1.3（含可选 mTLS）与已实测验证的国密 GM/T 0024-2014 SM2 双证书 TLCP 1.1（`ECC_SM4_GCM_SM3` / `ECC_SM4_CBC_SM3` + 双证书 KeyUsage 隔离校验 + 双向 mTLS CN 透传）及零停机原子热切 |
 | WebSocket / gRPC / 流式代理 | `src/proxy/*.lin` | RFC 6455 WebSocket 反向代理、`application/grpc` 5 字节帧与分块 trailer 透传、16 KiB 恒定内存流式转发 |
@@ -48,7 +48,7 @@ lin-edge/
 | OpenTelemetry 链路追踪 | `src/ops/tracing.lin` | 基于 `otel` 的 W3C `traceparent`/`tracestate` 透传、低基数 Span 属性（`http/1.1`、`https`、`tlcp`、`h3`、`grpc`、`websocket`）、有界内存留存、零敏感头泄露 |
 | 边缘函数 (`lin-fn`) | `src/routing/lin_fn.lin` | 带 `WasmSandboxBudget` 硬配额（fuel、输入/输出体积、超时）的 `FnRuntime`，支持版本化 `Deploy` 与原子 `Rollback` |
 | 零 CDN 运维大盘与指标 | `src/ops/dashboard.lin` | 基于 `loom-ui` + 内联 `chart` 矢量 SVG 图表 + 经 `svg.SanitizeSvg` 净化的 `icons` 几何图标渲染 `/_edge/dashboard`，配备每次请求 CSPRNG 随机 CSP Nonce（`default-src 'none'; style-src 'nonce-...'`）、零外部 CDN，及 `prometheus` 标准 `/metrics` |
-| 独立单二进制 CLI | `cmd/lin-edge/main.lin` | 命令行入口（支持 `--engine smart-http\|legacy`、`--h3-listen`、`--h3-alt-svc`、`--tls-listen`、`--tls-cert`、`--tls-key`、`--tls-client-ca`、`--tls-require-client-cert`） |
+| 独立单二进制 CLI | `cmd/edge/main.lin` | 命令行入口（支持 `--engine smart-http\|legacy`、`--h3-listen`、`--h3-alt-svc`、`--tls-listen`、`--tls-cert`、`--tls-key`、`--tls-client-ca`、`--tls-require-client-cert`） |
 
 ## 快速开始
 
@@ -56,10 +56,10 @@ lin-edge/
 
 ```bash
 # 编译单二进制
-lin build cmd/lin-edge --opt speed --strip -o lin-edge
+lin build cmd/edge --opt speed --strip -o edge
 
 # 启动 smart-http L7 接入 + HTTP/3 监听 + Alt-Svc + TLS 1.3/mTLS + 零 CDN 大盘 + 指标服务
-./lin-edge \
+./edge \
   --listen 127.0.0.1:8080 \
   --h3-listen 127.0.0.1:8443 \
   --h3-alt-svc 'h3=":8443"; ma=86400' \
@@ -85,32 +85,32 @@ lin build cmd/lin-edge --opt speed --strip -o lin-edge
 ### 2. 作为嵌入式库集成（`SmartEdgeServer` + `EdgeH3Server`）
 
 ```lin
-import lin_edge
+import edge
 
 pub fun Main() -> I64 {
-	var cfg = lin_edge.EdgeConfig.Default()
+	var cfg = edge.EdgeConfig.Default()
 	cfg.listenAddr = "127.0.0.1:8080"
 	cfg.maxKeepAliveRequests = 0
-	cfg.h3AltSvc = lin_edge.BuildAltSvcHeader(443, 86400)
+	cfg.h3AltSvc = edge.BuildAltSvcHeader(443, 86400)
 	cfg.staticDir = "./public"
-	cfg.routes.Push(lin_edge.RouteRule{
+	cfg.routes.Push(edge.RouteRule{
 		matchKind: .Prefix
 		pattern: "/static/"
 		target: .Static
 		cacheTtlSec: 60
 	})
 
-	let engine = match lin_edge.EdgeEngine.New(cfg) {
+	let engine = match edge.EdgeEngine.New(cfg) {
 		.Ok(e) => e
 		.Err(_) => return 1
 	}
 
-	_ = engine.fns.Deploy("ping", lin_edge.WasmSandboxBudget.Default(), (ctx: lin_edge.FnContext) => {
+	_ = engine.fns.Deploy("ping", edge.WasmSandboxBudget.Default(), (ctx: edge.FnContext) => {
 		try ctx.ConsumeFuel(5)
-		.Ok(lin_edge.EdgeResponse.Json(200, #"{"ok":true}"#))
+		.Ok(edge.EdgeResponse.Json(200, #"{"ok":true}"#))
 	})
 
-	let srv = match lin_edge.SmartEdgeServer.Bind(engine, cfg.listenAddr) {
+	let srv = match edge.SmartEdgeServer.Bind(engine, cfg.listenAddr) {
 		.Ok(s) => s
 		.Err(_) => return 1
 	}
@@ -122,7 +122,7 @@ pub fun Main() -> I64 {
 ## 安全边界与诚实定界
 
 - **零信任默认防线**：
-  - `smart-http` 与 `lin-edge` 严拒歧义 HTTP/1.1 帧头（`CL.CL`、`CL.TE`、`TE.CL`、混淆 `Transfer-Encoding`）、obs-fold、NUL/控制字符以及超限头/体（`400` / `413` / `431`），并在 `RequestCtxPool` 复用间隙显式清零 `Authorization`、`Cookie` 与请求/响应体缓冲。
+  - `smart-http` 与 `edge` 严拒歧义 HTTP/1.1 帧头（`CL.CL`、`CL.TE`、`TE.CL`、混淆 `Transfer-Encoding`）、obs-fold、NUL/控制字符以及超限头/体（`400` / `413` / `431`），并在 `RequestCtxPool` 复用间隙显式清零 `Authorization`、`Cookie` 与请求/响应体缓冲。
   - 静态路径规范化器拦截原始及双重编码穿越（`..`、`%2e%2e`、`%252e%252e`、`\`、NUL），返回 `403`。
   - SSRF 上游校验默认拒绝回环、RFC1918 私网、链路本地与云元数据（`169.254.169.254`）、非标准十/八/十六进制 IPv4、IPv6 回环/ULA/链路本地与 IPv4 映射 IPv6（本地联调需显式开启 `allowLoopbackUpstreams`）。
   - TLS 1.3 与国密 SM2 双证书 TLCP 监听器在无效/互换用途证书（严格执行 `digitalSignature` 与 `keyEncipherment` 分离）或启用 `requireClientAuth` 缺少 CA 时均 fail-closed，并剥离客户端伪造的 `x-tls-client-cn` 头。
@@ -140,8 +140,8 @@ pub fun Main() -> I64 {
 ### v0.3.0 验证矩阵与体积
 
 - **测试矩阵**：**`18/18` 全绿 ×4**（`--opt none` `4.14s` / `--opt size` `6.48s` / `--opt speed` `8.57s` / `--race` `9.47s`）
-- **静态检查**：`lin fmt --check .` 全绿；`lin check --deny-warnings` 在本机（含测试）、`x86_64-linux` 与 `cmd/lin-edge` 均为 `0w`
-- **单二进制体积**：**`6.1 MiB`**（`cmd/lin-edge --opt speed --strip`，集成完整 `smart-http` + `quic` + `tlcp` + `svg`/`icons`/`chart` 栈）
+- **静态检查**：`lin fmt --check .` 全绿；`lin check --deny-warnings` 在本机（含测试）、`x86_64-linux` 与 `cmd/edge` 均为 `0w`
+- **单二进制体积**：**`6.1 MiB`**（`cmd/edge --opt speed --strip`，集成完整 `smart-http` + `quic` + `tlcp` + `svg`/`icons`/`chart` 栈）
 - **实机回环端到端验证**：`smart-http` L7 接入（`maxKeepAliveRequests = 0`、RFC 9112 防走私、`RequestCtxPool` 显式清零、256 KiB 流式有界与 413 拒止、`SwitchableProtocol` 粘包热升级、`Hijack` WS 代理）、UDP `quic` HTTP/3 + `Alt-Svc`、国密 SM2 `tlcp` 双证书 GCM/CBC + mTLS 与零 CDN CSP Nonce 运维大盘
 
 ### 微基准测试（`lin bench --samples 3 --time 150ms`，v0.3.0）

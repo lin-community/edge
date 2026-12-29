@@ -1037,7 +1037,7 @@ fun TestV02OtelTraceparentPropagationAndLowCardinalitySpans(t: ^testing.Test) {
 	var foundMiss = false
 	var foundRoute = false
 	for attr in spans[0].attributes {
-		if attr.key == "lin_edge.cache.status" && attr.value == otel.AttrValue.Str("MISS") {
+		if attr.key == "edge.cache.status" && attr.value == otel.AttrValue.Str("MISS") {
 			foundMiss = true
 		}
 		if attr.key == "http.route" && attr.value == otel.AttrValue.Str("/api/") {
@@ -1058,7 +1058,7 @@ fun TestV02OtelTraceparentPropagationAndLowCardinalitySpans(t: ^testing.Test) {
 
 	var foundHit = false
 	for attr in spans[1].attributes {
-		if attr.key == "lin_edge.cache.status" && attr.value == otel.AttrValue.Str("HIT") {
+		if attr.key == "edge.cache.status" && attr.value == otel.AttrValue.Str("HIT") {
 			foundHit = true
 		}
 	}

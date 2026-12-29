@@ -6,7 +6,7 @@ import std.encoding
 import std.strings
 import tlcp
 import tls
-import lin_edge.core as edge_core
+import edge.core as edge_core
 
 /// Validates an ACME HTTP-01 token strictly against `[A-Za-z0-9_-]{1,128}`.
 pub fun IsValidAcmeToken(token: String) -> Bool {

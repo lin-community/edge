@@ -6,7 +6,7 @@ import resilience
 import std.net
 import std.strings
 import std.time
-import lin_edge.core as edge_core
+import edge.core as edge_core
 
 struct UpstreamNode {
 	host: String
@@ -446,7 +446,7 @@ pub fun IsIdempotentMethod(method: String) -> Bool {
 }
 
 /// Encodes an outbound HTTP/1.1 proxy request, stripping hop-by-hop headers and injecting
-/// `X-Forwarded-For`, `X-Forwarded-Proto`, `Via: 1.1 lin-edge`, and optional W3C `traceparent`.
+/// `X-Forwarded-For`, `X-Forwarded-Proto`, `Via: 1.1 edge`, and optional W3C `traceparent`.
 pub fun BuildUpstreamRequestBytesWithTrace(
 	req: edge_core.EdgeRequest,
 	upstreamHostPort: String,
@@ -495,7 +495,7 @@ pub fun BuildUpstreamRequestBytesWithTrace(
 	sb.Append(xff)
 	sb.Append("\r\nX-Forwarded-Proto: ")
 	sb.Append(proto)
-	sb.Append("\r\nVia: 1.1 lin-edge\r\n")
+	sb.Append("\r\nVia: 1.1 edge\r\n")
 	if req.body.Len() > 0 {
 		sb.Append("Content-Length: ")
 		sb.Append(req.body.Len().ToString())
@@ -512,7 +512,7 @@ pub fun BuildUpstreamRequestBytesWithTrace(
 }
 
 /// Encodes an outbound HTTP/1.1 proxy request, stripping hop-by-hop headers and injecting
-/// `X-Forwarded-For`, `X-Forwarded-Proto`, and `Via: 1.1 lin-edge`.
+/// `X-Forwarded-For`, `X-Forwarded-Proto`, and `Via: 1.1 edge`.
 pub fun BuildUpstreamRequestBytes(req: edge_core.EdgeRequest, upstreamHostPort: String) -> List[U8] {
 	BuildUpstreamRequestBytesWithTrace(req, upstreamHostPort, "", "http")
 }

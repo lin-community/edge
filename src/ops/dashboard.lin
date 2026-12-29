@@ -7,9 +7,9 @@ import loom_ui
 import otel
 import prometheus
 import svg
-import lin_edge.cache as edge_cache
-import lin_edge.core as edge_core
-import lin_edge.routing as edge_routing
+import edge.cache as edge_cache
+import edge.core as edge_core
+import edge.routing as edge_routing
 
 /// Prometheus telemetry handles owned by `EdgeEngine`.
 pub struct EdgeMetrics {
@@ -24,11 +24,11 @@ pub struct EdgeMetrics {
 
 def EdgeMetrics {
 	pub fun New() -> EdgeMetrics ! edge_core.EdgeError {
-		let reg = match prometheus.Registry.WithNamespace("lin_edge") {
+		let reg = match prometheus.Registry.WithNamespace("edge") {
 			.Ok(r) => r
 			.Err(e) => return .Err(edge_core.EdgeError.New(.ConfigError, e.ToString()))
 		}
-		let reqs = match reg.Counter("http_requests_total", "Total HTTP requests processed by lin-edge.") {
+		let reqs = match reg.Counter("http_requests_total", "Total HTTP requests processed by edge.") {
 			.Ok(c) => c
 			.Err(e) => return .Err(edge_core.EdgeError.New(.ConfigError, e.ToString()))
 		}
@@ -305,7 +305,7 @@ pub fun RenderEdgeDashboardHtmlWithNonce(
 	}
 
 	let upTable = loom_ui.DataTable(loom_ui.DataTableProps{
-		id: "lin-edge-upstreams"
+		id: "edge-upstreams"
 		caption: "Upstream Pools & Circuit Breakers"
 		columns: [
 			loom_ui.TableColumn{
@@ -362,7 +362,7 @@ pub fun RenderEdgeDashboardHtmlWithNonce(
 	let content = loom_ui.Div("lui-stack", [loom_ui.Div("lui-grid", cards), upTable])
 
 	let shellHtml = loom_ui.RenderAppShell(loom_ui.AppShellProps{
-		appName: "lin-edge"
+		appName: "edge"
 		theme: theme
 		userRoles: ["admin"]
 		navItems: [
@@ -384,12 +384,12 @@ pub fun RenderEdgeDashboardHtmlWithNonce(
 			},
 		]
 		breadcrumbs: [
-			loom_ui.BreadcrumbItem{ label: "lin-edge"; href: "/_edge/dashboard" },
+			loom_ui.BreadcrumbItem{ label: "edge"; href: "/_edge/dashboard" },
 			loom_ui.BreadcrumbItem{ label: "Control Plane"; href: "/_edge/dashboard" },
 		]
 		headerActionsHtml: loom_ui.Span("lui-badge", "Pure-Lin v0.3 · smart-http · H3")
 		content: content
-		sidebarFooter: loom_ui.Span("lui-muted", "lin-edge 0.3.0")
+		sidebarFooter: loom_ui.Span("lui-muted", "edge 0.3.0")
 	})
 
 	// Build zero-CDN inline SVG telemetry & vector icon strip (sanitized via `svg` & `icons`).
@@ -403,7 +403,7 @@ pub fun RenderEdgeDashboardHtmlWithNonce(
 	let upChartSvg = RenderUpstreamTrafficChartSvg(theme, upstreams)
 
 	let sb = StringBuilder.WithCapacity(shellHtml.Len() + cacheChartSvg.Len() + upChartSvg.Len() + 4096)
-	sb.Append(#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>lin-edge Dashboard</title><style nonce=""#)
+	sb.Append(#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>edge Dashboard</title><style nonce=""#)
 	sb.Append(safeNonce)
 	sb.Append(#"">"#)
 	sb.Append(loom_ui.GenerateDualThemeCss())

@@ -1,11 +1,11 @@
 English | [简体中文](README.zh-CN.md)
 
-# lin-edge
+# edge
 
 **Pure-Lin all-in-one edge proxy (`v0.3.0`) powered by `smart-http` L7 ingress & compressed radix router, `quic` HTTP/3 + `Alt-Svc`, native TLS 1.3 (+ optional mTLS) & verified GM/T 0024 SM2 dual-certificate TLCP 1.1 termination, WebSocket/gRPC/streaming proxy, dynamic Nacos/etcd upstream discovery, OpenTelemetry W3C tracing, 2-tier CDN with Singleflight, `gzip` / `brotli` / `zstd` negotiation, `lin-fn` serverless runtime, zero-CDN `svg` / `icons` / `chart` / `loom-ui` ops dashboard, and Prometheus metrics.**
 
 - **100% Pure Lin**: Zero `unsafe`, zero FFI (`std.ffi` / `@Extern` / `@Link`), zero JVM/Node/CGO runtime dependencies.
-- **Embeddable Library + Standalone Single Binary**: Embed `lin_edge.EdgeEngine` / `SmartEdgeServer` / `EdgeH3Server` / `EdgeTlsServer` / `EdgeTlcpServer` / `EdgeServer` in any Lin application, or run the `lin-edge` CLI binary directly (`6.1 MiB` stripped with full `smart-http` + `quic` + `tlcp` + `svg`/`icons`/`chart` stack).
+- **Embeddable Library + Standalone Single Binary**: Embed `edge.EdgeEngine` / `SmartEdgeServer` / `EdgeH3Server` / `EdgeTlsServer` / `EdgeTlcpServer` / `EdgeServer` in any Lin application, or run the `edge` CLI binary directly (`6.1 MiB` stripped with full `smart-http` + `quic` + `tlcp` + `svg`/`icons`/`chart` stack).
 
 ## Installation
 
@@ -13,17 +13,17 @@ Requires **Lin `>=0.22.0`**.
 
 ```toml
 [dependencies]
-lin_edge = { pkg = "lin-community/lin-edge", version = "0.3.0" }
+edge = { pkg = "lin-community/edge", version = "0.3.0" }
 ```
 
 ## Architecture & Directory Layout (`src/` Acyclic DAG)
 
 ```text
-lin-edge/
-├── cmd/lin-edge/main.lin        # Standalone CLI (smart-http default, TLS 1.3/mTLS, H3/Alt-Svc)
+edge/
+├── cmd/edge/main.lin        # Standalone CLI (smart-http default, TLS 1.3/mTLS, H3/Alt-Svc)
 └── src/
-    ├── lin_edge.lin             # Root facade (target-independent core APIs)
-    ├── lin_edge_net.lin         # Network facade (HAS_NET && HAS_THREADS)
+    ├── edge.lin             # Root facade (target-independent core APIs)
+    ├── edge_net.lin         # Network facade (HAS_NET && HAS_THREADS)
     ├── core/                    # config.lin, security.lin, types.lin
     ├── cache/                   # cdn_cache.lin, compress.lin
     ├── tls/                     # acme_tls.lin, tls_listener.lin, h3_listener.lin
@@ -40,7 +40,7 @@ lin-edge/
 | Zero-Trust HTTP/1.1 & Security | `src/core/security.lin` | Anti-smuggling HTTP/1.1 parser (`CL.CL`, `CL.TE`, `TE.CL`, obfuscated TE, obs-fold, CTL/NUL), path traversal canonicalizer (`..`, `%2e%2e`, `%252e%252e`, `\`, NUL), SSRF host guard (RFC1918, loopback, `169.254.169.254`, decimal/octal/hex IPv4, `::1`, `::ffff:127.0.0.1`, `fc00::/7`, `fe80::/10`) |
 | Dynamic TOML Config | `src/core/config.lin` | `ParseEdgeConfigToml` via `lin-community/toml` (`server.max_keepalive_requests`, `http3.listen`, `http3.alt_svc`) + thread-safe atomic `ConfigStore.ReloadToml` |
 | L7 Router | `src/routing/router.lin` | Zero-alloc exact / longest-prefix / wildcard `*` routing to static files, upstream pools, or `lin-fn` functions |
-| 2-Tier CDN & Singleflight | `src/cache/cdn_cache.lin` | Bounded L1 LRU (`ETag`/`304`, `Range` `206`/`416`, `Cache-Control`), L2 `storage-kit` 4KB `PageCache` with CRC32C tamper detection, and concurrent `SingleflightGroup` origin-fetch coalescing |
+| 2-Tier CDN & Singleflight | `src/cache/cdn_cache.lin` | Bounded L1 LRU (`ETag`/`304`, `Range` `206`/`416`, `Cache-Control`), L2 `storage` 4KB `PageCache` with CRC32C tamper detection, and concurrent `SingleflightGroup` origin-fetch coalescing |
 | Content Compression | `src/cache/compress.lin` | RFC `Accept-Encoding` q-weight negotiation across `zstd` (`zstd-pure`), `br` (`brotli`), and `gzip`, with `Vary: Accept-Encoding` |
 | ACME & TLS 1.3 / SM2 TLCP | `src/tls/acme_tls.lin`, `src/tls/tls_listener.lin` | Strict HTTP-01 challenge store + native TLS 1.3 (+ optional mTLS) & verified GM/T 0024-2014 SM2 dual-certificate TLCP 1.1 (`ECC_SM4_GCM_SM3` / `ECC_SM4_CBC_SM3` + KeyUsage separation + mTLS CN stamping) with zero-downtime certificate hot-swap |
 | WebSocket / gRPC / Streaming Proxy | `src/proxy/*.lin` | RFC 6455 WebSocket reverse proxy, `application/grpc` 5-byte frame & chunked trailer passthrough, and 16 KiB constant-memory streaming proxy |
@@ -48,7 +48,7 @@ lin-edge/
 | OpenTelemetry Tracing | `src/ops/tracing.lin` | W3C `traceparent`/`tracestate` propagation via `otel`, low-cardinality Server spans (`http/1.1`, `https`, `tlcp`, `h3`, `grpc`, `websocket`), bounded span retention, zero sensitive header leaks |
 | Serverless Runtime (`lin-fn`) | `src/routing/lin_fn.lin` | Sandboxed `FnRuntime` with hard `WasmSandboxBudget` quotas (fuel, input/output bytes, timeout), versioned `Deploy` + atomic `Rollback`, cold/warm telemetry |
 | Zero-CDN Ops Console & Metrics | `src/ops/dashboard.lin` | `/_edge/dashboard` rendered with `loom-ui` + inline `chart` SVG telemetry charts + `icons` geometric icons sanitized by `svg.SanitizeSvg`, strict CSPRNG CSP nonce (`default-src 'none'; style-src 'nonce-...'`), zero external CDNs, and `/metrics` via `prometheus` |
-| Standalone CLI | `cmd/lin-edge/main.lin` | Single-binary edge server (`--engine smart-http\|legacy`, `--h3-listen`, `--h3-alt-svc`, `--tls-listen`, `--tls-cert`, `--tls-key`, `--tls-client-ca`, `--tls-require-client-cert`) |
+| Standalone CLI | `cmd/edge/main.lin` | Single-binary edge server (`--engine smart-http\|legacy`, `--h3-listen`, `--h3-alt-svc`, `--tls-listen`, `--tls-cert`, `--tls-key`, `--tls-client-ca`, `--tls-require-client-cert`) |
 
 ## Quick Start
 
@@ -56,10 +56,10 @@ lin-edge/
 
 ```bash
 # Build single binary
-lin build cmd/lin-edge --opt speed --strip -o lin-edge
+lin build cmd/edge --opt speed --strip -o edge
 
 # Launch smart-http L7 ingress + HTTP/3 listener + Alt-Svc + TLS 1.3/mTLS + dashboard + metrics
-./lin-edge \
+./edge \
   --listen 127.0.0.1:8080 \
   --h3-listen 127.0.0.1:8443 \
   --h3-alt-svc 'h3=":8443"; ma=86400' \
@@ -85,32 +85,32 @@ Built-in endpoints:
 ### 2. Embed as a Library (`SmartEdgeServer` + `EdgeH3Server`)
 
 ```lin
-import lin_edge
+import edge
 
 pub fun Main() -> I64 {
-	var cfg = lin_edge.EdgeConfig.Default()
+	var cfg = edge.EdgeConfig.Default()
 	cfg.listenAddr = "127.0.0.1:8080"
 	cfg.maxKeepAliveRequests = 0
-	cfg.h3AltSvc = lin_edge.BuildAltSvcHeader(443, 86400)
+	cfg.h3AltSvc = edge.BuildAltSvcHeader(443, 86400)
 	cfg.staticDir = "./public"
-	cfg.routes.Push(lin_edge.RouteRule{
+	cfg.routes.Push(edge.RouteRule{
 		matchKind: .Prefix
 		pattern: "/static/"
 		target: .Static
 		cacheTtlSec: 60
 	})
 
-	let engine = match lin_edge.EdgeEngine.New(cfg) {
+	let engine = match edge.EdgeEngine.New(cfg) {
 		.Ok(e) => e
 		.Err(_) => return 1
 	}
 
-	_ = engine.fns.Deploy("ping", lin_edge.WasmSandboxBudget.Default(), (ctx: lin_edge.FnContext) => {
+	_ = engine.fns.Deploy("ping", edge.WasmSandboxBudget.Default(), (ctx: edge.FnContext) => {
 		try ctx.ConsumeFuel(5)
-		.Ok(lin_edge.EdgeResponse.Json(200, #"{"ok":true}"#))
+		.Ok(edge.EdgeResponse.Json(200, #"{"ok":true}"#))
 	})
 
-	let srv = match lin_edge.SmartEdgeServer.Bind(engine, cfg.listenAddr) {
+	let srv = match edge.SmartEdgeServer.Bind(engine, cfg.listenAddr) {
 		.Ok(s) => s
 		.Err(_) => return 1
 	}
@@ -122,7 +122,7 @@ pub fun Main() -> I64 {
 ## Security & Honest Scope Boundaries
 
 - **Zero-Trust Defaults**:
-  - `smart-http` and `lin-edge` strictly reject ambiguous HTTP/1.1 framing (`CL.CL`, `CL.TE`, `TE.CL`, obfuscated `Transfer-Encoding`), obs-fold headers, NUL/CTL bytes, and oversized headers/bodies (`400` / `413` / `431`), and explicitly zeroize pooled `RequestCtx` sensitive buffers (`Authorization`, `Cookie`, body) between requests.
+  - `smart-http` and `edge` strictly reject ambiguous HTTP/1.1 framing (`CL.CL`, `CL.TE`, `TE.CL`, obfuscated `Transfer-Encoding`), obs-fold headers, NUL/CTL bytes, and oversized headers/bodies (`400` / `413` / `431`), and explicitly zeroize pooled `RequestCtx` sensitive buffers (`Authorization`, `Cookie`, body) between requests.
   - Static path canonicalizer rejects raw and double-encoded traversal (`..`, `%2e%2e`, `%252e%252e`, `\`, NUL) with `403`.
   - Upstream SSRF guard blocks loopback, RFC1918 private networks, link-local / cloud metadata (`169.254.169.254`), non-canonical decimal/octal/hex IPv4, IPv6 loopback/ULA/link-local, and IPv4-mapped IPv6 addresses by default (loopback requires explicit opt-in `allowLoopbackUpstreams`).
   - TLS 1.3 and SM2 dual-cert TLCP listeners fail closed on invalid/swapped certs (`digitalSignature` vs `keyEncipherment` KeyUsage separation enforced) or `requireClientAuth` without CA roots, and strip client-spoofed `x-tls-client-cn` headers.
@@ -140,8 +140,8 @@ Measured with `lin 0.22.0-dev` on `aarch64-macos`.
 ### v0.3.0 Verification & Footprint
 
 - **Tests**: **`18/18` passed ×4** (`--opt none` `4.14s` / `--opt size` `6.48s` / `--opt speed` `8.57s` / `--race` `9.47s`)
-- **Static Checks**: `lin fmt --check .` clean; `lin check --deny-warnings` `0w` across native (`--include-tests`), `x86_64-linux`, and `cmd/lin-edge`
-- **Binary Size**: **`6.1 MiB`** (`cmd/lin-edge --opt speed --strip`, full `smart-http` + `quic` + `tlcp` + `svg`/`icons`/`chart` stack)
+- **Static Checks**: `lin fmt --check .` clean; `lin check --deny-warnings` `0w` across native (`--include-tests`), `x86_64-linux`, and `cmd/edge`
+- **Binary Size**: **`6.1 MiB`** (`cmd/edge --opt speed --strip`, full `smart-http` + `quic` + `tlcp` + `svg`/`icons`/`chart` stack)
 - **Live Loopback E2E Verified**: `smart-http` L7 ingress (`maxKeepAliveRequests = 0`, RFC 9112 smuggling rejection, `RequestCtxPool` zeroization, streaming 256 KiB O(chunk) + 413 cap, `SwitchableProtocol` sticky-frame upgrade, `Hijack` WS proxy), UDP `quic` HTTP/3 + `Alt-Svc`, SM2 `tlcp` dual-cert GCM/CBC + mTLS, and zero-CDN CSP-nonced dashboard
 
 ### Microbenchmarks (`lin bench --samples 3 --time 150ms`, v0.3.0)

@@ -2,7 +2,7 @@
 //! versioned hot-update swaps & instant rollback, and strict `WasmSandboxBudget` fuel/size caps.
 
 import std.time
-import lin_edge.core as edge_core
+import edge.core as edge_core
 
 /// Hard execution resource budget enforced on every `lin-fn` invocation.
 pub struct WasmSandboxBudget {

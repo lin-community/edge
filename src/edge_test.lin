@@ -1,5 +1,5 @@
 //! Comprehensive unit, security adversarial, concurrency (`--race`), and real TCP Keep-Alive
-//! integration tests for `lin-edge`.
+//! integration tests for `edge`.
 
 @file:When(BuildTarget.IS_TEST)
 
@@ -218,11 +218,11 @@ pub fun TestCdnCacheL1L2TamperDetectionRangeEtagAndSingleflight50(t: ^testing.Te
 	req416.headers.Set("range", "bytes=9999-10000")
 	t.Equal(BuildCachedHttpResponse(hit1, req416, "HIT").status, 416)
 
-	// 2. Evict L1 only -> L2 `storage_kit` CRC32C fallback succeeds!
+	// 2. Evict L1 only -> L2 `storage` CRC32C fallback succeeds!
 	cache.EvictL1OnlyForTest("k1")
 	match cache.Get("k1", now) {
 		.Some(e) => t.Equal(e.body.Len(), 256)
-		.None => t.Fail("expected L2 storage-kit hit after L1 eviction")
+		.None => t.Fail("expected L2 storage hit after L1 eviction")
 	}
 	t.Equal(cache.Stats().l2Hits, 1)
 
@@ -273,7 +273,7 @@ pub fun TestCompressionGzipBrotliZstdRoundTrip(t: ^testing.Test) {
 	let sb = StringBuilder.WithCapacity(2048)
 	var i: I64 = 0
 	for i < 40 {
-		sb.Append("lin-edge pure-Lin CDN compression verification payload with repeatable text 0123456789. ")
+		sb.Append("edge pure-Lin CDN compression verification payload with repeatable text 0123456789. ")
 		i += 1
 	}
 	let rawStr = sb.Build()
@@ -399,20 +399,17 @@ pub fun TestAcmeTlsTlcpHotSwapLinFnAndDashboard(t: ^testing.Test) {
 	let dash = eng.HandleRequest(EdgeRequest.Simple("GET", "/_edge/dashboard"))
 	t.Equal(dash.status, 200)
 	let dashHtml = String.FromBytes(dash.body.AsSlice())
-	t.Assert(dashHtml.Contains("lin-edge") && dashHtml.Contains("TLS1.3+TLCP"), "dashboard HTML missing key markers")
+	t.Assert(dashHtml.Contains("edge") && dashHtml.Contains("TLS1.3+TLCP"), "dashboard HTML missing key markers")
 	let prom = eng.HandleRequest(EdgeRequest.Simple("GET", "/metrics"))
 	t.Equal(prom.status, 200)
-	t.Assert(
-		String.FromBytes(prom.body.AsSlice()).Contains("lin_edge_http_requests_total"),
-		"prometheus metric missing",
-	)
+	t.Assert(String.FromBytes(prom.body.AsSlice()).Contains("edge_http_requests_total"), "prometheus metric missing")
 }
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS && BuildTarget.HAS_FS)
 @Test
 pub fun TestEndToEndTcpKeepAliveProxyAndStatic(t: ^testing.Test) {
 	let dir = t.TempDir()
-	let sampleContent = "Hello from lin-edge static server! " +
+	let sampleContent = "Hello from edge static server! " +
 		"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" +
 		"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" +
 		"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"

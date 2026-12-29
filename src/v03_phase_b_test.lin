@@ -1,4 +1,4 @@
-//! Phase B-1 / B-2 (`v0.3`) end-to-end tests for `lin-edge`:
+//! Phase B-1 / B-2 (`v0.3`) end-to-end tests for `edge`:
 //! 1. `smart-http ^0.1.0` L7 ingress/radix core (RFC 9112 smuggling guards, `maxKeepAliveRequests = 0`,
 //!    zero-leak `RequestCtxPool`, streaming body bounds, `SwitchableProtocol` & `Hijack` WS upgrade)
 //! 2. `quic ^0.1.0` HTTP/3 listener + `Alt-Svc: h3=":443"; ma=86400` + OTel `"h3"` tracing
@@ -609,7 +609,7 @@ pub fun TestV03QuicHttp3ListenerAndAltSvcE2E(t: ^testing.Test) {
 		}
 	}
 	t.Equal(rHealth.status, 200)
-	t.Equal(String.FromBytes(rHealth.body.AsSlice()), #"{"status":"ok","service":"lin-edge"}"#)
+	t.Equal(String.FromBytes(rHealth.body.AsSlice()), #"{"status":"ok","service":"edge"}"#)
 
 	let rFn = match cli.Request(quic.H3Request.Get("localhost", "/fn/h3ping"), 3000) {
 		.Ok(r) => r
@@ -656,12 +656,12 @@ pub fun TestV03QuicHttp3ListenerAndAltSvcE2E(t: ^testing.Test) {
 	var sawH3Span = false
 	for sp in spans {
 		for attr in sp.attributes {
-			if attr.key == "lin_edge.protocol" && attr.value == otel.AttrValue.Str("h3") {
+			if attr.key == "edge.protocol" && attr.value == otel.AttrValue.Str("h3") {
 				sawH3Span = true
 			}
 		}
 	}
-	t.Assert(sawH3Span, "OTel span must record lin_edge.protocol=h3")
+	t.Assert(sawH3Span, "OTel span must record edge.protocol=h3")
 }
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)

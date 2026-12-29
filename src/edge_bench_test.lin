@@ -1,4 +1,4 @@
-//! Formal `@Bench` benchmarks for `lin-edge` core hot paths:
+//! Formal `@Bench` benchmarks for `edge` core hot paths:
 //! HTTP/1.1 anti-smuggling parser, route match, CDN Cache hit, gzip/brotli/zstd compression, and `lin-fn`.
 
 @file:When(BuildTarget.IS_TEST)
@@ -10,7 +10,7 @@ import std.testing
 fun MakeCompressible4KB() -> List[U8] {
 	let sb = StringBuilder.WithCapacity(4096)
 	for sb.Len() < 4096 {
-		sb.Append(#"{"service":"lin-edge","cache":"HIT","tls":"TLS1.3+TLCP","msg":"pure-Lin high throughput edge proxy"}\#n"#)
+		sb.Append(#"{"service":"edge","cache":"HIT","tls":"TLS1.3+TLCP","msg":"pure-Lin high throughput edge proxy"}\#n"#)
 	}
 	let s = sb.Build()
 	let out = List[U8].WithCapacity(4096)
