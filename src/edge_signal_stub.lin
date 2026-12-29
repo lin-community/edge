@@ -1,0 +1,5 @@
+//! Non-signal target facade re-export for `edge` (`SignalShutdownGuard` / `InstallSignalShutdown`).
+
+@file:When(!BuildTarget.HAS_PROCESS || !BuildTarget.HAS_THREADS || (BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX))
+
+pub import edge.server { InstallSignalShutdown; SignalShutdownGuard }

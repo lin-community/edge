@@ -1,4 +1,5 @@
-//! `edge` root facade re-exporting core, cache, routing, proxy, TLS, ops, and server APIs.
+//! `edge` root facade re-exporting core, cache, routing, proxy, TLS, ops, and server APIs
+//! via Lin 0.22.0-rc.1 same-package explicit `pub import` declarations.
 //!
 //! Submodules (strict acyclic DAG):
 //! - `edge.core`: HTTP/1.1 request/response types, TOML `ConfigStore`, anti-smuggling/SSRF/path security
@@ -7,423 +8,163 @@
 //! - `edge.proxy`: constant-memory streaming proxy, WebSocket proxy, gRPC/h2c proxy
 //! - `edge.ops`: OpenTelemetry W3C tracing, Prometheus metrics, `loom-ui` dashboard
 //! - `edge.tls`: ACME HTTP-01 store, `CertManager`, native TLS 1.3 (+mTLS) & GM TLCP 1.1 listeners
-//! - `edge.server`: `EdgeEngine`, `EdgeServer`, `EdgeTlsServer`, `EdgeTlcpServer`
+//! - `edge.server`: `EdgeEngine`, `EdgeServer`, `EdgeTlsServer`, `EdgeTlcpServer`, graceful shutdown
 //!
 //! Note: The `UpstreamWatcher` trait is exported directly from `edge.routing`.
 
-import etcd
-import edge.cache as edge_cache
-import edge.core as edge_core
-import edge.ops as edge_ops
-import edge.proxy as edge_proxy
-import edge.routing as edge_routing
-import edge.server as edge_server
-import edge.tls as edge_tls
-import loom_ui
-import nacos
-import quic
-import smart_http
-import std.net
-import tls
-
 // --- core ---
-pub const MAX_REQUEST_LINE_BYTES: I64 = edge_core.MAX_REQUEST_LINE_BYTES
-pub const MAX_HEADERS: I64 = edge_core.MAX_HEADERS
-pub const MAX_HEADER_LINE_BYTES: I64 = edge_core.MAX_HEADER_LINE_BYTES
-pub const DEFAULT_MAX_BODY_BYTES: I64 = edge_core.DEFAULT_MAX_BODY_BYTES
-pub const DEFAULT_STREAM_THRESHOLD_BYTES: I64 = edge_core.DEFAULT_STREAM_THRESHOLD_BYTES
-pub const DEFAULT_MAX_GRPC_FRAME_BYTES: I64 = edge_core.DEFAULT_MAX_GRPC_FRAME_BYTES
-pub const MAX_KEEPALIVE_REQUESTS: I64 = edge_core.MAX_KEEPALIVE_REQUESTS
+pub import edge.core {
+	BalancePolicy
+	ConfigStore
+	DEFAULT_MAX_BODY_BYTES
+	DEFAULT_MAX_GRPC_FRAME_BYTES
+	DEFAULT_STREAM_THRESHOLD_BYTES
+	EdgeConfig
+	EdgeError
+	EdgeErrorKind
+	EdgeRequest
+	EdgeResponse
+	GuessMimeType
+	HttpReasonPhrase
+	MAX_HEADERS
+	MAX_HEADER_LINE_BYTES
+	MAX_KEEPALIVE_REQUESTS
+	MAX_REQUEST_LINE_BYTES
+	ParseEdgeConfigToml
+	ParseHttp1Request
+	ParsedHttp1
+	RouteMatchKind
+	RouteRule
+	RouteTarget
+	SanitizeStaticPath
+	SerializeHttp1ResponseInto
+	UpstreamPoolConfig
+	UpstreamTarget
+	ValidateUpstreamHost
+}
 
-pub alias EdgeErrorKind = edge_core.EdgeErrorKind
-pub alias EdgeError = edge_core.EdgeError
-pub alias EdgeRequest = edge_core.EdgeRequest
-pub alias EdgeResponse = edge_core.EdgeResponse
 @When(BuildTarget.HAS_THREADS)
-pub alias EdgeLock = edge_core.EdgeLock
-pub alias RouteMatchKind = edge_core.RouteMatchKind
-pub alias RouteTarget = edge_core.RouteTarget
-pub alias RouteRule = edge_core.RouteRule
-pub alias UpstreamTarget = edge_core.UpstreamTarget
-pub alias BalancePolicy = edge_core.BalancePolicy
-pub alias UpstreamPoolConfig = edge_core.UpstreamPoolConfig
-pub alias EdgeConfig = edge_core.EdgeConfig
-pub alias ConfigStore = edge_core.ConfigStore
-pub alias ParsedHttp1 = edge_core.ParsedHttp1
-
-pub fun HttpReasonPhrase(status: I64) -> String {
-	edge_core.HttpReasonPhrase(status)
-}
-
-pub fun GuessMimeType(path: String) -> String {
-	edge_core.GuessMimeType(path)
-}
-
-pub fun SerializeHttp1ResponseInto(dst: List[U8], resp: EdgeResponse, keepAlive: Bool, headOnly: Bool) {
-	edge_core.SerializeHttp1ResponseInto(dst, resp, keepAlive, headOnly)
-}
-
-pub fun ParseEdgeConfigToml(src: String) -> EdgeConfig ! EdgeError {
-	edge_core.ParseEdgeConfigToml(src)
-}
-
-pub fun ParseHttp1Request(raw: Slice[U8], maxBodyBytes: I64, clientIp: String) -> ?ParsedHttp1 ! EdgeError {
-	edge_core.ParseHttp1Request(raw, maxBodyBytes, clientIp)
-}
-
-pub fun SanitizeStaticPath(urlPath: String) -> String ! EdgeError {
-	edge_core.SanitizeStaticPath(urlPath)
-}
-
-pub fun ValidateUpstreamHost(rawHost: String, allowLoopback: Bool) -> Unit ! EdgeError {
-	edge_core.ValidateUpstreamHost(rawHost, allowLoopback)
-}
+pub import edge.core { EdgeLock }
 
 // --- cache ---
-pub alias CachedEntry = edge_cache.CachedEntry
-pub alias CacheStats = edge_cache.CacheStats
-pub alias CdnCache = edge_cache.CdnCache
-pub alias SingleflightGroup = edge_cache.SingleflightGroup
-pub alias ContentEncoding = edge_cache.ContentEncoding
-
-pub fun ComputeWeakEtag(body: Slice[U8]) -> String {
-	edge_cache.ComputeWeakEtag(body)
-}
-
-pub fun ParseCacheControlTtl(headerVal: String, defaultTtlSec: I64) -> I64 {
-	edge_cache.ParseCacheControlTtl(headerVal, defaultTtlSec)
-}
-
-pub fun ParseByteRange(rangeHeader: String, totalLen: I64) -> ?struct(I64, I64) ! EdgeError {
-	edge_cache.ParseByteRange(rangeHeader, totalLen)
-}
-
-pub fun BuildCachedHttpResponse(entry: CachedEntry, req: EdgeRequest, cacheLabel: String) -> EdgeResponse {
-	edge_cache.BuildCachedHttpResponse(entry, req, cacheLabel)
-}
-
-pub fun NowMillis() -> I64 {
-	edge_cache.NowMillis()
-}
-
-pub fun NegotiateEncoding(acceptEncoding: String) -> ContentEncoding {
-	edge_cache.NegotiateEncoding(acceptEncoding)
-}
-
-pub fun IsAlreadyCompressedMime(contentType: String) -> Bool {
-	edge_cache.IsAlreadyCompressedMime(contentType)
-}
-
-pub fun CompressBytes(enc: ContentEncoding, raw: List[U8]) -> List[U8] ! EdgeError {
-	edge_cache.CompressBytes(enc, raw)
-}
-
-pub fun DecompressBytesChecked(enc: ContentEncoding, data: List[U8], maxOutputBytes: I64) -> List[U8] ! EdgeError {
-	edge_cache.DecompressBytesChecked(enc, data, maxOutputBytes)
-}
-
-pub fun MaybeCompressResponse(resp: EdgeResponse, acceptEncoding: String, minBytes: I64) -> EdgeResponse {
-	edge_cache.MaybeCompressResponse(resp, acceptEncoding, minBytes)
+pub import edge.cache {
+	BuildCachedHttpResponse
+	CacheStats
+	CachedEntry
+	CdnCache
+	CompressBytes
+	ComputeWeakEtag
+	ContentEncoding
+	DecompressBytesChecked
+	IsAlreadyCompressedMime
+	MaybeCompressResponse
+	NegotiateEncoding
+	NowMillis
+	ParseByteRange
+	ParseCacheControlTtl
+	SingleflightGroup
 }
 
 // --- routing ---
-pub alias RouteTable = edge_routing.RouteTable
-pub alias UpstreamNodeStats = edge_routing.UpstreamNodeStats
-pub alias UpstreamPool = edge_routing.UpstreamPool
+pub import edge.routing {
+	BuildUpstreamRequestBytes
+	BuildUpstreamRequestBytesWithTrace
+	DynamicUpstreamSyncer
+	FnContext
+	FnRuntime
+	FnStats
+	IsHopByHopHeader
+	IsIdempotentMethod
+	MapEtcdPairsToTargets
+	MapNacosInstancesToTargets
+	ParseEtcdEndpointValue
+	ParseUpstreamResponse
+	RouteTable
+	StaticSnapshotWatcher
+	UpstreamNodeStats
+	UpstreamPool
+	WasmSandboxBudget
+	WildcardMatch
+}
+
 @When(BuildTarget.HAS_NET)
-pub alias NacosUpstreamWatcher = edge_routing.NacosUpstreamWatcher
-@When(BuildTarget.HAS_NET)
-pub alias EtcdUpstreamWatcher = edge_routing.EtcdUpstreamWatcher
-pub alias StaticSnapshotWatcher = edge_routing.StaticSnapshotWatcher
-pub alias DynamicUpstreamSyncer = edge_routing.DynamicUpstreamSyncer
-pub alias WasmSandboxBudget = edge_routing.WasmSandboxBudget
-pub alias FnContext = edge_routing.FnContext
-pub alias FnStats = edge_routing.FnStats
-pub alias FnRuntime = edge_routing.FnRuntime
-
-pub fun WildcardMatch(pattern: String, text: String) -> Bool {
-	edge_routing.WildcardMatch(pattern, text)
-}
-
-pub fun IsHopByHopHeader(lowerName: String) -> Bool {
-	edge_routing.IsHopByHopHeader(lowerName)
-}
-
-pub fun IsIdempotentMethod(method: String) -> Bool {
-	edge_routing.IsIdempotentMethod(method)
-}
-
-pub fun BuildUpstreamRequestBytesWithTrace(
-	req: EdgeRequest,
-	upstreamHostPort: String,
-	traceparent: String,
-	forwardedProto: String,
-) -> List[U8] {
-	edge_routing.BuildUpstreamRequestBytesWithTrace(req, upstreamHostPort, traceparent, forwardedProto)
-}
-
-pub fun BuildUpstreamRequestBytes(req: EdgeRequest, upstreamHostPort: String) -> List[U8] {
-	edge_routing.BuildUpstreamRequestBytes(req, upstreamHostPort)
-}
-
-pub fun ParseUpstreamResponse(raw: Slice[U8], maxResponseBytes: I64) -> EdgeResponse ! EdgeError {
-	edge_routing.ParseUpstreamResponse(raw, maxResponseBytes)
-}
-
-pub fun ForwardToUpstreamPoolTraced(
-	pool: UpstreamPool,
-	req: EdgeRequest,
-	maxResponseBytes: I64,
-	traceparent: String,
-	forwardedProto: String,
-) -> struct(EdgeResponse, I64) ! EdgeError {
-	edge_routing.ForwardToUpstreamPoolTraced(pool, req, maxResponseBytes, traceparent, forwardedProto)
-}
-
-pub fun ForwardToUpstreamPool(pool: UpstreamPool, req: EdgeRequest, maxResponseBytes: I64) -> EdgeResponse ! EdgeError {
-	edge_routing.ForwardToUpstreamPool(pool, req, maxResponseBytes)
-}
-
-pub fun MapNacosInstancesToTargets(instances: List[nacos.ServiceInstance]) -> List[UpstreamTarget] ! EdgeError {
-	edge_routing.MapNacosInstancesToTargets(instances)
-}
-
-pub fun ParseEtcdEndpointValue(rawVal: String) -> UpstreamTarget ! EdgeError {
-	edge_routing.ParseEtcdEndpointValue(rawVal)
-}
-
-pub fun MapEtcdPairsToTargets(pairs: List[etcd.KvPair]) -> List[UpstreamTarget] ! EdgeError {
-	edge_routing.MapEtcdPairsToTargets(pairs)
+pub import edge.routing {
+	EtcdUpstreamWatcher
+	ForwardToUpstreamPool
+	ForwardToUpstreamPoolTraced
+	NacosUpstreamWatcher
 }
 
 // --- proxy ---
-pub const STREAM_CHUNK_BYTES: I64 = edge_proxy.STREAM_CHUNK_BYTES
-
-pub alias ParsedHttp1Head = edge_proxy.ParsedHttp1Head
-pub alias WebSocketProxyLimits = edge_proxy.WebSocketProxyLimits
-pub alias GrpcFrame = edge_proxy.GrpcFrame
-
-pub fun TryParseHttp1RequestHead(raw: Slice[U8], maxBodyBytes: I64, clientIp: String) -> ?ParsedHttp1Head ! EdgeError {
-	edge_proxy.TryParseHttp1RequestHead(raw, maxBodyBytes, clientIp)
+pub import edge.proxy {
+	BuildGrpcUpstreamRequestBytes
+	BuildWebSocketUpstreamRequest
+	DecodeGrpcFrames
+	EncodeGrpcFrame
+	GrpcFrame
+	IsGrpcRequest
+	IsH2cUpgradeRequest
+	IsWebSocketUpgradeRequest
+	ParseGrpcUpstreamResponse
+	ParsedHttp1Head
+	STREAM_CHUNK_BYTES
+	TryParseHttp1RequestHead
+	ValidateWebSocketUpgrade
+	ValidateWsFrameHeader
+	WebSocketProxyLimits
 }
 
-pub fun StreamForwardTcpToUpstream(
-	var clientConn: net.TcpStream,
-	initialBodyBytes: Slice[U8],
-	pool: UpstreamPool,
-	head: ParsedHttp1Head,
-	maxBodyBytes: I64,
-	traceparent: String,
-) -> I64 ! EdgeError {
-	edge_proxy.StreamForwardTcpToUpstream(var clientConn, initialBodyBytes, pool, head, maxBodyBytes, traceparent)
-}
+@When(BuildTarget.HAS_NET)
+pub import edge.proxy { ForwardGrpcToUpstreamPool }
 
-pub fun StreamForwardTlsToUpstream(
-	var clientTls: tls.TlsStream,
-	initialBodyBytes: Slice[U8],
-	pool: UpstreamPool,
-	head: ParsedHttp1Head,
-	maxBodyBytes: I64,
-	traceparent: String,
-) -> I64 ! EdgeError {
-	edge_proxy.StreamForwardTlsToUpstream(var clientTls, initialBodyBytes, pool, head, maxBodyBytes, traceparent)
-}
-
-pub fun IsWebSocketUpgradeRequest(req: EdgeRequest) -> Bool {
-	edge_proxy.IsWebSocketUpgradeRequest(req)
-}
-
-pub fun ValidateWebSocketUpgrade(req: EdgeRequest) -> Unit ! EdgeError {
-	edge_proxy.ValidateWebSocketUpgrade(req)
-}
-
-pub fun ValidateWsFrameHeader(buf: Slice[U8], maxFrameBytes: I64) -> Unit ! EdgeError {
-	edge_proxy.ValidateWsFrameHeader(buf, maxFrameBytes)
-}
-
-pub fun BuildWebSocketUpstreamRequest(
-	req: EdgeRequest,
-	upstreamHostPort: String,
-	traceparent: String,
-	forwardedProto: String,
-) -> List[U8] {
-	edge_proxy.BuildWebSocketUpstreamRequest(req, upstreamHostPort, traceparent, forwardedProto)
-}
-
-pub fun ProxyWebSocketOverTcp(
-	var clientConn: net.TcpStream,
-	initialClientBytes: Slice[U8],
-	pool: UpstreamPool,
-	req: EdgeRequest,
-	limits: WebSocketProxyLimits,
-	traceparent: String,
-) -> I64 ! EdgeError {
-	edge_proxy.ProxyWebSocketOverTcp(var clientConn, initialClientBytes, pool, req, limits, traceparent)
-}
-
-pub fun ProxyWebSocketOverTls(
-	var clientTls: tls.TlsStream,
-	initialClientBytes: Slice[U8],
-	pool: UpstreamPool,
-	req: EdgeRequest,
-	limits: WebSocketProxyLimits,
-	traceparent: String,
-) -> I64 ! EdgeError {
-	edge_proxy.ProxyWebSocketOverTls(var clientTls, initialClientBytes, pool, req, limits, traceparent)
-}
-
-pub fun IsGrpcRequest(req: EdgeRequest) -> Bool {
-	edge_proxy.IsGrpcRequest(req)
-}
-
-pub fun IsH2cUpgradeRequest(req: EdgeRequest) -> Bool {
-	edge_proxy.IsH2cUpgradeRequest(req)
-}
-
-pub fun EncodeGrpcFrame(compressed: Bool, payload: Slice[U8], maxFrameBytes: I64) -> List[U8] ! EdgeError {
-	edge_proxy.EncodeGrpcFrame(compressed, payload, maxFrameBytes)
-}
-
-pub fun DecodeGrpcFrames(raw: Slice[U8], maxFrameBytes: I64) -> List[GrpcFrame] ! EdgeError {
-	edge_proxy.DecodeGrpcFrames(raw, maxFrameBytes)
-}
-
-pub fun BuildGrpcUpstreamRequestBytes(
-	req: EdgeRequest,
-	upstreamHostPort: String,
-	traceparent: String,
-	forwardedProto: String,
-) -> List[U8] {
-	edge_proxy.BuildGrpcUpstreamRequestBytes(req, upstreamHostPort, traceparent, forwardedProto)
-}
-
-pub fun ParseGrpcUpstreamResponse(
-	raw: Slice[U8],
-	maxFrameBytes: I64,
-	maxResponseBytes: I64,
-) -> EdgeResponse ! EdgeError {
-	edge_proxy.ParseGrpcUpstreamResponse(raw, maxFrameBytes, maxResponseBytes)
-}
-
-pub fun ForwardGrpcToUpstreamPool(
-	pool: UpstreamPool,
-	req: EdgeRequest,
-	maxFrameBytes: I64,
-	maxResponseBytes: I64,
-	traceparent: String,
-	forwardedProto: String,
-) -> EdgeResponse ! EdgeError {
-	edge_proxy.ForwardGrpcToUpstreamPool(pool, req, maxFrameBytes, maxResponseBytes, traceparent, forwardedProto)
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub import edge.proxy {
+	ProxyWebSocketOverTcp
+	ProxyWebSocketOverTls
+	StreamForwardTcpToUpstream
+	StreamForwardTlsToUpstream
 }
 
 // --- tls ---
-pub alias AcmeChallengeStore = edge_tls.AcmeChallengeStore
-pub alias TlsProfile = edge_tls.TlsProfile
-pub alias CertBundle = edge_tls.CertBundle
-pub alias CertManager = edge_tls.CertManager
-
-pub fun IsValidAcmeToken(token: String) -> Bool {
-	edge_tls.IsValidAcmeToken(token)
-}
-
-pub fun BuildAltSvcHeader(port: I64, maxAgeSec: I64) -> String {
-	edge_tls.BuildAltSvcHeader(port, maxAgeSec)
-}
-
-pub fun H3RequestToEdgeRequest(req: quic.H3Request, clientIp: String) -> EdgeRequest {
-	edge_tls.H3RequestToEdgeRequest(req, clientIp)
-}
-
-pub fun EdgeResponseToH3Response(streamId: U64, resp: EdgeResponse) -> quic.H3Response {
-	edge_tls.EdgeResponseToH3Response(streamId, resp)
-}
-
-pub fun DispatchH3Request(
-	req: quic.H3Request,
-	clientIp: String,
-	handle: (EdgeRequest, String) -> EdgeResponse,
-) -> quic.H3Response {
-	edge_tls.DispatchH3Request(req, clientIp, handle)
+pub import edge.tls {
+	AcmeChallengeStore
+	BuildAltSvcHeader
+	CertBundle
+	CertManager
+	DispatchH3Request
+	EdgeResponseToH3Response
+	H3RequestToEdgeRequest
+	IsValidAcmeToken
+	TlsProfile
 }
 
 // --- ops ---
-pub const DEFAULT_MAX_RETAINED_SPANS: I64 = edge_ops.DEFAULT_MAX_RETAINED_SPANS
-
-pub alias RequestTrace = edge_ops.RequestTrace
-pub alias EdgeTracer = edge_ops.EdgeTracer
-pub alias EdgeMetrics = edge_ops.EdgeMetrics
-
-pub fun NormalizeRouteLabel(routeLabel: String) -> String {
-	edge_ops.NormalizeRouteLabel(routeLabel)
-}
-
-pub fun GenerateDashboardNonce() -> String {
-	edge_ops.GenerateDashboardNonce()
-}
-
-pub fun BuildDashboardCspHeader(nonce: String) -> String {
-	edge_ops.BuildDashboardCspHeader(nonce)
-}
-
-pub fun SanitizeDashboardSvg(rawSvg: String) -> String {
-	edge_ops.SanitizeDashboardSvg(rawSvg)
-}
-
-pub fun RenderEdgeIconSvg(name: String, size: I64, color: String) -> String {
-	edge_ops.RenderEdgeIconSvg(name, size, color)
-}
-
-pub fun RenderCacheTelemetryChartSvg(theme: loom_ui.ThemeMode, cacheStats: CacheStats) -> String {
-	edge_ops.RenderCacheTelemetryChartSvg(theme, cacheStats)
-}
-
-pub fun RenderUpstreamTrafficChartSvg(theme: loom_ui.ThemeMode, upstreams: List[UpstreamNodeStats]) -> String {
-	edge_ops.RenderUpstreamTrafficChartSvg(theme, upstreams)
-}
-
-pub fun RenderEdgeDashboardHtmlWithNonce(
-	theme: loom_ui.ThemeMode,
-	nonce: String,
-	configEpoch: I64,
-	certEpoch: I64,
-	cacheStats: CacheStats,
-	upstreams: List[UpstreamNodeStats],
-	fnStats: List[FnStats],
-) -> String {
-	edge_ops.RenderEdgeDashboardHtmlWithNonce(theme, nonce, configEpoch, certEpoch, cacheStats, upstreams, fnStats)
-}
-
-pub fun RenderEdgeDashboardHtml(
-	theme: loom_ui.ThemeMode,
-	configEpoch: I64,
-	certEpoch: I64,
-	cacheStats: CacheStats,
-	upstreams: List[UpstreamNodeStats],
-	fnStats: List[FnStats],
-) -> String {
-	edge_ops.RenderEdgeDashboardHtml(theme, configEpoch, certEpoch, cacheStats, upstreams, fnStats)
+pub import edge.ops {
+	BuildDashboardCspHeader
+	DEFAULT_MAX_RETAINED_SPANS
+	EdgeMetrics
+	EdgeTracer
+	GenerateDashboardNonce
+	NormalizeRouteLabel
+	RenderCacheTelemetryChartSvg
+	RenderEdgeDashboardHtml
+	RenderEdgeDashboardHtmlWithNonce
+	RenderEdgeIconSvg
+	RenderUpstreamTrafficChartSvg
+	RequestTrace
+	SanitizeDashboardSvg
 }
 
 // --- server ---
-pub alias EdgeEngine = edge_server.EdgeEngine
-pub alias SmartEdgeHandler = edge_server.SmartEdgeHandler
-
-pub fun BuildEdgeHttpLimits(cfg: EdgeConfig) -> smart_http.HttpLimits {
-	edge_server.BuildEdgeHttpLimits(cfg)
+pub import edge.server {
+	BuildEdgeHttpLimits
+	BuildEdgeHttpServerConfig
+	BuildEdgeRadixRouter
+	EdgeEngine
+	RequestCtxToEdgeRequest
+	SmartEdgeHandler
+	WriteEdgeResponseToCtx
 }
 
-pub fun BuildEdgeHttpServerConfig(cfg: EdgeConfig) -> smart_http.HttpServerConfig {
-	edge_server.BuildEdgeHttpServerConfig(cfg)
-}
-
-pub fun BuildEdgeRadixRouter(engine: EdgeEngine, protocol: String) -> smart_http.RadixRouter {
-	edge_server.BuildEdgeRadixRouter(engine, protocol)
-}
-
-pub fun RequestCtxToEdgeRequest(ctx: smart_http.RequestCtx) -> EdgeRequest {
-	edge_server.RequestCtxToEdgeRequest(ctx)
-}
-
-pub fun WriteEdgeResponseToCtx(var ctx: smart_http.RequestCtx, resp: EdgeResponse) {
-	edge_server.WriteEdgeResponseToCtx(var ctx, resp)
-}
+@When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
+pub import edge.server { InstallSignalShutdown; SignalShutdownGuard; StartSignalShutdownLoop }

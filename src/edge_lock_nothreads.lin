@@ -2,6 +2,4 @@
 
 @file:When(!BuildTarget.HAS_THREADS)
 
-import edge.core as edge_core
-
-pub alias EdgeLock = edge_core.EdgeLock
+pub import edge.core { EdgeLock }

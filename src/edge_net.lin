@@ -2,17 +2,6 @@
 
 @file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 
-import edge.server as edge_server
-import edge.tls as edge_tls
+pub import edge.tls { H3EngineHooks; H3Listener; TlcpListener; Tls13Listener; TlsEngineHooks }
 
-pub alias TlsEngineHooks = edge_tls.TlsEngineHooks
-pub alias Tls13Listener = edge_tls.Tls13Listener
-pub alias TlcpListener = edge_tls.TlcpListener
-pub alias H3EngineHooks = edge_tls.H3EngineHooks
-pub alias H3Listener = edge_tls.H3Listener
-
-pub alias EdgeServer = edge_server.EdgeServer
-pub alias EdgeTlsServer = edge_server.EdgeTlsServer
-pub alias EdgeTlcpServer = edge_server.EdgeTlcpServer
-pub alias EdgeH3Server = edge_server.EdgeH3Server
-pub alias SmartEdgeServer = edge_server.SmartEdgeServer
+pub import edge.server { EdgeH3Server; EdgeServer; EdgeTlcpServer; EdgeTlsServer; SmartEdgeServer }

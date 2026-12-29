@@ -332,6 +332,17 @@ pub fun Main() -> I64 {
 			if let .Some(tlsSrv) = tlsSrvOpt {
 				tlsSrv.StartBackground()
 			}
+			let sigGuard = edge.InstallSignalShutdown((sigName: String) => {
+				Println("edge: received " + sigName + ", shutting down gracefully...")
+				srv.Shutdown()
+				if let .Some(tlsSrv) = tlsSrvOpt {
+					tlsSrv.Shutdown()
+				}
+				if let .Some(h3Srv) = h3SrvOpt {
+					h3Srv.Shutdown()
+				}
+			})
+			defer sigGuard.Close()
 			Println("edge (legacy) listening on http://" + cfg.listenAddr + " (port=" + (srv.Port() as I64).ToString() + ")")
 			srv.ServeLoop()
 		} else {
@@ -345,12 +356,36 @@ pub fun Main() -> I64 {
 			if let .Some(tlsSrv) = tlsSrvOpt {
 				tlsSrv.StartBackground()
 			}
+			let sigGuard = edge.InstallSignalShutdown((sigName: String) => {
+				Println("edge: received " + sigName + ", shutting down gracefully...")
+				srv.Shutdown()
+				if let .Some(tlsSrv) = tlsSrvOpt {
+					tlsSrv.Shutdown()
+				}
+				if let .Some(h3Srv) = h3SrvOpt {
+					h3Srv.Shutdown()
+				}
+			})
+			defer sigGuard.Close()
 			Println("edge (smart-http) listening on http://" + cfg.listenAddr + " (port=" + (srv.Port() as I64).ToString() + ")")
 			srv.ServeLoop()
 		}
 	} else if let .Some(tlsSrv) = tlsSrvOpt {
+		let sigGuard = edge.InstallSignalShutdown((sigName: String) => {
+			Println("edge: received " + sigName + ", shutting down gracefully...")
+			tlsSrv.Shutdown()
+			if let .Some(h3Srv) = h3SrvOpt {
+				h3Srv.Shutdown()
+			}
+		})
+		defer sigGuard.Close()
 		tlsSrv.ServeLoop()
 	} else if let .Some(h3Srv) = h3SrvOpt {
+		let sigGuard = edge.InstallSignalShutdown((sigName: String) => {
+			Println("edge: received " + sigName + ", shutting down gracefully...")
+			h3Srv.Shutdown()
+		})
+		defer sigGuard.Close()
 		h3Srv.ServeLoop()
 	}
 	0
