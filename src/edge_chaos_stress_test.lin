@@ -1,0 +1,179 @@
+//! Live loopback high-concurrency burst benchmark & chaos fault-injection stress suite for `edge`.
+//! Runs 16 concurrent keep-alive workers over `SmartEdgeServer`, measures real QPS and P50/P99 latency,
+//! injects abrupt disconnects and malformed/smuggling/traversal frames, and verifies full recovery.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import core.atomic
+import std.net
+import std.sync
+import std.testing
+import std.time
+
+fun EdgeSortI64(var xs: List[I64]) {
+	var i: I64 = 1
+	for i < xs.Len() {
+		let key = xs[i]
+		var j = i - 1
+		for j >= 0 && xs[j] > key {
+			xs.Set(j + 1, xs[j])
+			j -= 1
+		}
+		xs.Set(j + 1, key)
+		i += 1
+	}
+}
+
+fun EdgePctI64(sorted: List[I64], pct: I64) -> I64 {
+	if sorted.Len() == 0 {
+		return 0
+	}
+	var idx = (sorted.Len() - 1) * pct / 100
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= sorted.Len() {
+		idx = sorted.Len() - 1
+	}
+	sorted[idx]
+}
+
+@Test
+pub fun TestEdgeSmartHttpBurstQpsAndChaosRecovery(t: ^testing.Test) {
+	let cfg = EdgeConfig.Default()
+	let engine = match EdgeEngine.New(cfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = engine.fns.Deploy("ping", WasmSandboxBudget.Default(), (ctx: FnContext) => {
+		try ctx.ConsumeFuel(2)
+		.Ok(EdgeResponse.Text(200, "edge-pong"))
+	})
+
+	let srv = match SmartEdgeServer.Bind(engine, "127.0.0.1:0") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let port = srv.Port()
+	srv.StartBackground()
+	defer srv.Shutdown()
+
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)
+
+	// 1. Live loopback keep-alive burst: 16 workers x 40 reqs = 640 requests.
+	let workers: I64 = 16
+	let reqsPerWorker: I64 = 40
+	let totalReqs = workers * reqsPerWorker
+	let okCount = box atomic.I64.New(0)
+	let latMu = Mutex[List[I64]].New(List[I64].WithCapacity(totalReqs))
+	let wg = sync.WaitGroup.New()
+	let reqWire = b"GET /fn/ping HTTP/1.1\r\nHost: edge.local\r\nConnection: keep-alive\r\n\r\n"
+	let t0 = time.Instant.Now()
+
+	var w: I64 = 0
+	for w < workers {
+		wg.Add(1)
+		_ = spawn {
+			let local = List[I64].WithCapacity(reqsPerWorker)
+			if let .Ok(c0) = net.TcpStream.Connect(addr) {
+				var cli = c0
+				var r: I64 = 0
+				for r < reqsPerWorker {
+					let rt0 = time.Instant.Now()
+					if V03WriteAllTcp(var cli, reqWire) {
+						let resp = V03ReadUntilContains(var cli, "edge-pong", 2048)
+						if resp.Contains("200 OK") && resp.Contains("edge-pong") {
+							local.Push(rt0.Elapsed().AsMicros())
+							_ = (*okCount).FetchAdd(1)
+						}
+					}
+					r += 1
+				}
+				cli.Close()
+			}
+			latMu.With { dst => (*dst).AppendSlice(local.AsSlice()) }
+			wg.Done()
+		}
+		w += 1
+	}
+	wg.Wait()
+	let wallUs = t0.Elapsed().AsMicros()
+	let wallSafe = if wallUs <= 0 { 1 } else { wallUs }
+	let qps = totalReqs * 1_000_000 / wallSafe
+	let latsCopy = List[I64].WithCapacity(totalReqs)
+	latMu.With { src => latsCopy.AppendSlice((*src).AsSlice()) }
+	var lats = latsCopy
+	EdgeSortI64(var lats)
+	let p50 = EdgePctI64(lats, 50)
+	let p99 = EdgePctI64(lats, 99)
+	t.Equal((*okCount).Load(), totalReqs, "all 640 concurrent edge HTTP/1.1 requests must succeed")
+	Println("[bench] edge SmartEdgeServer burst: 16w x 40r = ${totalReqs} reqs, wall=${wallUs}us, QPS=${qps}, P50=${p50}us, P99=${p99}us")
+
+	// 2. Chaos fault-injection burst: abrupt disconnects, smuggling, bare LF, traversal.
+	let chaosReqs: List[String] = [
+		"GET /fn/ping HTTP/1.1\r\nHost: chaos",
+		"POST /fn/ping HTTP/1.1\r\nHost: chaos\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+		"POST /fn/ping HTTP/1.1\r\nHost: chaos\r\nContent-Length: 8192\r\n\r\nshort-body",
+		"GET /fn/ping HTTP/1.1\nHost: bare-lf\r\n\r\n",
+		"\0\xFF\xFE\x03GARBAGE\r\n\r\n",
+		"GET /../secret HTTP/1.1\r\nHost: edge.local\r\nConnection: close\r\n\r\n",
+	]
+	let chaosWorkers: I64 = 18
+	let wgChaos = sync.WaitGroup.New()
+	var cw: I64 = 0
+	for cw < chaosWorkers {
+		let payload = chaosReqs[cw % chaosReqs.Len()]
+		wgChaos.Add(1)
+		_ = spawn {
+			if let .Ok(c0) = net.TcpStream.Connect(addr) {
+				var cli = c0
+				_ = V03WriteAllTcp(var cli, payload.Bytes())
+				cli.Close()
+			}
+			wgChaos.Done()
+		}
+		cw += 1
+	}
+	wgChaos.Wait()
+	time.SleepMillis(30)
+
+	// 3. Recovery verification: 16 fresh concurrent /healthz + /fn/ping requests succeed 200 OK.
+	let recOk = box atomic.I64.New(0)
+	let wgRec = sync.WaitGroup.New()
+	var rw: I64 = 0
+	for rw < workers {
+		let idx = rw
+		wgRec.Add(1)
+		_ = spawn {
+			if let .Ok(c0) = net.TcpStream.Connect(addr) {
+				var cli = c0
+				let req = if idx % 2 == 0 {
+					"GET /healthz HTTP/1.1\r\nHost: edge.local\r\nConnection: close\r\n\r\n"
+				} else {
+					"GET /fn/ping HTTP/1.1\r\nHost: edge.local\r\nConnection: close\r\n\r\n"
+				}
+				if V03WriteAllTcp(var cli, req.Bytes()) {
+					let needle = if idx % 2 == 0 { "ok" } else { "edge-pong" }
+					let resp = V03ReadUntilContains(var cli, needle, 2048)
+					if resp.Contains("200 OK") && resp.Contains(needle) {
+						_ = (*recOk).FetchAdd(1)
+					}
+				}
+				cli.Close()
+			}
+			wgRec.Done()
+		}
+		rw += 1
+	}
+	wgRec.Wait()
+	t.Equal((*recOk).Load(), workers, "all 16 post-chaos recovery requests must return 200 OK")
+	let stats = srv.PoolStats()
+	t.Assert(stats.reused >= 16, "expected RequestCtxPool reuse across burst")
+	Println("[chaos] edge chaos=${chaosWorkers} malformed/abrupt, recovery=${(*recOk).Load()}/${workers}, pool_reused=${stats.reused}, zeroized=${stats.totalZeroizedBytes}B")
+}
