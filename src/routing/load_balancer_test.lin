@@ -1,0 +1,87 @@
+//! Unit tests for `edge.routing` LoadBalancerStrategy (RoundRobin, WeightedRoundRobin,
+//! LeastConn, ConsistentHash) and NodeHealthTracker circuit-breaker skip semantics.
+
+@file:When(BuildTarget.IS_TEST)
+
+import resilience
+import std.testing
+import edge.core as edge_core
+
+fun MakeTestNodes() -> List[UpstreamNode] {
+	let h0 = match NodeHealthTracker.New(2, 15000) {
+		.Ok(h) => h
+		.Err(_) => panic "tracker init"
+	}
+	let h1 = match NodeHealthTracker.New(2, 15000) {
+		.Ok(h) => h
+		.Err(_) => panic "tracker init"
+	}
+	let h2 = match NodeHealthTracker.New(2, 15000) {
+		.Ok(h) => h
+		.Err(_) => panic "tracker init"
+	}
+	[
+		UpstreamNode{
+			host: "10.0.0.1"
+			port: 8001
+			addr: "10.0.0.1:8001"
+			weight: 3
+			currentWeight: 0
+			activeConns: 0
+			health: h0
+		},
+		UpstreamNode{
+			host: "10.0.0.2"
+			port: 8002
+			addr: "10.0.0.2:8002"
+			weight: 1
+			currentWeight: 0
+			activeConns: 0
+			health: h1
+		},
+		UpstreamNode{
+			host: "10.0.0.3"
+			port: 8003
+			addr: "10.0.0.3:8003"
+			weight: 1
+			currentWeight: 0
+			activeConns: 0
+			health: h2
+		},
+	]
+}
+
+@Test
+fun TestLoadBalancerStrategiesAndCircuitBreakerSkip(t: ^testing.Test) {
+	let nodes = MakeTestNodes()
+	let rrCursor = box 0
+	let nowMs = resilience.MonotonicNowMs()
+
+	// 1. RoundRobin cycles 0 -> 1 -> 2 -> 0
+	t.Equal(SelectHealthyNodeIndex(nodes, .RoundRobin, rrCursor, nowMs), 0)
+	t.Equal(SelectHealthyNodeIndex(nodes, .RoundRobin, rrCursor, nowMs), 1)
+	t.Equal(SelectHealthyNodeIndex(nodes, .RoundRobin, rrCursor, nowMs), 2)
+	t.Equal(SelectHealthyNodeIndex(nodes, .RoundRobin, rrCursor, nowMs), 0)
+
+	// 2. ConsistentHash (Rendezvous HRW) is deterministic per key and skips tripped nodes
+	let k1First = SelectHealthyNodeIndex(nodes, .ConsistentHash("tenant:alpha"), rrCursor, nowMs)
+	let k1Second = SelectHealthyNodeIndex(nodes, .ConsistentHash("tenant:alpha"), rrCursor, nowMs)
+	t.Equal(k1First, k1Second)
+	t.Assert(k1First >= 0 && k1First < 3, "consistent hash index in range")
+
+	// Trip breaker on k1First and confirm failover to another healthy node
+	nodes[k1First].health.breaker.RecordFailureAt(nowMs)
+	nodes[k1First].health.breaker.RecordFailureAt(nowMs)
+	let k1Failover = SelectHealthyNodeIndex(nodes, .ConsistentHash("tenant:alpha"), rrCursor, nowMs)
+	t.Assert(k1Failover >= 0 && k1Failover != k1First, "must fail over away from tripped breaker")
+
+	// 3. LeastConn selects lowest activeConns/weight score among remaining healthy nodes
+	let other = if k1Failover == 0 { 1 } else { 0 }
+	nodes[k1Failover].activeConns = 10
+	nodes[other].activeConns = 0
+	if other != k1First {
+		let lc = SelectHealthyNodeIndex(nodes, .LeastConn, rrCursor, nowMs)
+		t.Assert(lc != k1Failover && lc != k1First, "least-conn prefers lower load healthy node")
+	}
+	_ = edge_core.BalancePolicy.WeightedRoundRobin
+}

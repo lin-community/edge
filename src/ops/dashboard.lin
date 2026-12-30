@@ -111,14 +111,17 @@ pub fun SanitizeDashboardSvg(rawSvg: String) -> String {
 	}
 }
 
-/// Renders a crisp inline geometric vector icon from `lin-community/icons` (`DefaultIconSet`)
-/// and passes it through `svg.SanitizeSvg` for defense-in-depth XSS/SSRF safety.
-pub fun RenderEdgeIconSvg(name: String, size: I64, color: String) -> String {
-	let iconSet = icons.DefaultIconSet.New()
+fun RenderEdgeIconFromSet(iconSet: icons.DefaultIconSet, name: String, size: I64, color: String) -> String {
 	match iconSet.ToSvg(name, size, color, 1.75) {
 		.Some(raw) => SanitizeDashboardSvg(raw)
 		.None => ""
 	}
+}
+
+/// Renders a crisp inline geometric vector icon from `lin-community/icons` (`DefaultIconSet`)
+/// and passes it through `svg.SanitizeSvg` for defense-in-depth XSS/SSRF safety.
+pub fun RenderEdgeIconSvg(name: String, size: I64, color: String) -> String {
+	RenderEdgeIconFromSet(icons.DefaultIconSet.New(), name, size, color)
 }
 
 /// Renders a zero-CDN inline vector SVG chart summarizing L1/L2 CDN cache telemetry via `chart ^0.2.1`.
@@ -224,15 +227,7 @@ fun RenderSanitizedBrandEmblem(accent: String) -> String {
 	SanitizeDashboardSvg(raw)
 }
 
-/// Extra zero-CDN layout CSS scoped inside the nonce-protected `<style nonce="...">` block.
-fun DashboardVisualCss() -> String {
-	".le-viz-section{margin-top:1.25rem;display:grid;gap:1rem;grid-template-columns:repeat(auto-fit,minmax(320px,1fr))}" +
-		".le-viz-card{background:var(--lui-surface,#0f172a);border:1px solid var(--lui-border,#1e293b);border-radius:12px;padding:1rem}" +
-		".le-viz-head{display:flex;align-items:center;gap:0.5rem;margin-bottom:0.75rem;font-weight:600;font-size:0.95rem}" +
-		".le-icon-bar{display:flex;flex-wrap:wrap;gap:0.75rem;margin:1rem 0 0.25rem 0;align-items:center}" +
-		".le-pill{display:inline-flex;align-items:center;gap:0.4rem;padding:0.3rem 0.65rem;border-radius:999px;border:1px solid var(--lui-border,#1e293b);font-size:0.8rem}" +
-		".le-chart-frame{width:100%;min-height:220px;overflow:hidden;border-radius:8px}"
-}
+const DASHBOARD_VISUAL_CSS: String = ".le-viz-section{margin-top:1.25rem;display:grid;gap:1rem;grid-template-columns:repeat(auto-fit,minmax(320px,1fr))}.le-viz-card{background:var(--lui-surface,#0f172a);border:1px solid var(--lui-border,#1e293b);border-radius:12px;padding:1rem}.le-viz-head{display:flex;align-items:center;gap:0.5rem;margin-bottom:0.75rem;font-weight:600;font-size:0.95rem}.le-icon-bar{display:flex;flex-wrap:wrap;gap:0.75rem;margin:1rem 0 0.25rem 0;align-items:center}.le-pill{display:inline-flex;align-items:center;gap:0.4rem;padding:0.3rem 0.65rem;border-radius:999px;border:1px solid var(--lui-border,#1e293b);font-size:0.8rem}.le-chart-frame{width:100%;min-height:220px;overflow:hidden;border-radius:8px}"
 
 /// Renders the `/_edge/dashboard` zero-CDN HTML document with an explicit CSP `nonce`,
 /// `loom-ui` AppShell + DataTable, `icons` inline vector icons, `svg` sanitization, and `chart` inline SVGs.
@@ -392,13 +387,14 @@ pub fun RenderEdgeDashboardHtmlWithNonce(
 		sidebarFooter: loom_ui.Span("lui-muted", "edge 0.3.0")
 	})
 
-	// Build zero-CDN inline SVG telemetry & vector icon strip (sanitized via `svg` & `icons`).
+	// Build zero-CDN inline SVG telemetry & vector icon strip (single iconSet instance + svg sanitize).
+	let iconSet = icons.DefaultIconSet.New()
 	let brandSvg = RenderSanitizedBrandEmblem(accentColor)
-	let shieldSvg = RenderEdgeIconSvg("shield-check", 16, accentColor)
-	let routerSvg = RenderEdgeIconSvg("router", 16, accentColor)
-	let globeSvg = RenderEdgeIconSvg("globe", 16, accentColor)
-	let cacheIconSvg = RenderEdgeIconSvg("cache", 16, accentColor)
-	let serverIconSvg = RenderEdgeIconSvg("server", 16, accentColor)
+	let shieldSvg = RenderEdgeIconFromSet(iconSet, "shield-check", 16, accentColor)
+	let routerSvg = RenderEdgeIconFromSet(iconSet, "router", 16, accentColor)
+	let globeSvg = RenderEdgeIconFromSet(iconSet, "globe", 16, accentColor)
+	let cacheIconSvg = RenderEdgeIconFromSet(iconSet, "cache", 16, accentColor)
+	let serverIconSvg = RenderEdgeIconFromSet(iconSet, "server", 16, accentColor)
 	let cacheChartSvg = RenderCacheTelemetryChartSvg(theme, cacheStats)
 	let upChartSvg = RenderUpstreamTrafficChartSvg(theme, upstreams)
 
@@ -408,7 +404,7 @@ pub fun RenderEdgeDashboardHtmlWithNonce(
 	sb.Append(#"">"#)
 	sb.Append(loom_ui.GenerateDualThemeCss())
 	sb.Append(loom_ui.GenerateBaseStylesCss())
-	sb.Append(DashboardVisualCss())
+	sb.Append(DASHBOARD_VISUAL_CSS)
 	sb.Append("</style></head><body>")
 	sb.Append(shellHtml)
 	sb.Append(#"<section class="lui-main" aria-label="Inline Vector Telemetry">"#)

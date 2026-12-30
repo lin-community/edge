@@ -1,0 +1,88 @@
+//! Platform-conditional I/O & upstream forwarding adapters for `EdgeEngine`.
+
+import std.fs
+import std.strings
+import edge.core as edge_core
+import edge.proxy as edge_proxy
+import edge.routing as edge_routing
+
+fun UpstreamErrorToResponse(e: edge_core.EdgeError) -> edge_core.EdgeResponse {
+	if e.kind == .BudgetExceeded || e.message.ToAsciiLower().Contains("timeout") {
+		return edge_core.EdgeResponse.Text(504, "gateway timeout")
+	}
+	if e.kind == .PayloadTooLarge {
+		return edge_core.EdgeResponse.Text(502, "upstream payload too large")
+	}
+	edge_core.EdgeResponse.Text(502, "bad gateway")
+}
+
+@When(BuildTarget.HAS_FS)
+fun ReadStaticFile(path: String) -> List[U8] ! edge_core.EdgeError {
+	match fs.ReadBytes(path) {
+		.Ok(b) => .Ok(b)
+		.Err(e) => .Err(edge_core.EdgeError.New(.NotFound, e.ToString()))
+	}
+}
+
+@When(!BuildTarget.HAS_FS)
+fun ReadStaticFile(path: String) -> List[U8] ! edge_core.EdgeError {
+	_ = path
+	.Err(edge_core.EdgeError.New(.NotFound, "filesystem unavailable on target"))
+}
+
+@When(BuildTarget.HAS_NET)
+fun ForwardRequestPlatformTraced(
+	pool: edge_routing.UpstreamPool,
+	req: edge_core.EdgeRequest,
+	maxBytes: I64,
+	traceparent: String,
+	forwardedProto: String,
+) -> struct(edge_core.EdgeResponse, I64) ! edge_core.EdgeError {
+	edge_routing.ForwardToUpstreamPoolTraced(pool, req, maxBytes, traceparent, forwardedProto)
+}
+
+@When(!BuildTarget.HAS_NET)
+fun ForwardRequestPlatformTraced(
+	pool: edge_routing.UpstreamPool,
+	req: edge_core.EdgeRequest,
+	maxBytes: I64,
+	traceparent: String,
+	forwardedProto: String,
+) -> struct(edge_core.EdgeResponse, I64) ! edge_core.EdgeError {
+	_ = pool
+	_ = req
+	_ = maxBytes
+	_ = traceparent
+	_ = forwardedProto
+	.Err(edge_core.EdgeError.New(.UpstreamError, "network unavailable on target"))
+}
+
+@When(BuildTarget.HAS_NET)
+fun ForwardGrpcPlatform(
+	pool: edge_routing.UpstreamPool,
+	req: edge_core.EdgeRequest,
+	maxFrameBytes: I64,
+	maxResponseBytes: I64,
+	traceparent: String,
+	forwardedProto: String,
+) -> edge_core.EdgeResponse ! edge_core.EdgeError {
+	edge_proxy.ForwardGrpcToUpstreamPool(pool, req, maxFrameBytes, maxResponseBytes, traceparent, forwardedProto)
+}
+
+@When(!BuildTarget.HAS_NET)
+fun ForwardGrpcPlatform(
+	pool: edge_routing.UpstreamPool,
+	req: edge_core.EdgeRequest,
+	maxFrameBytes: I64,
+	maxResponseBytes: I64,
+	traceparent: String,
+	forwardedProto: String,
+) -> edge_core.EdgeResponse ! edge_core.EdgeError {
+	_ = pool
+	_ = req
+	_ = maxFrameBytes
+	_ = maxResponseBytes
+	_ = traceparent
+	_ = forwardedProto
+	.Err(edge_core.EdgeError.New(.UpstreamError, "network unavailable on target"))
+}

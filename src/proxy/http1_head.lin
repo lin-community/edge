@@ -1,0 +1,205 @@
+//! HTTP/1.1 streaming request head parser (delegating to `edge_core.ParseHttp1HeadCore`),
+//! streaming outbound request head encoder, and upstream response head sanitizer.
+
+import bytes
+import std.net
+import std.strings
+import edge.core as edge_core
+import edge.routing as edge_routing
+
+/// Streaming chunk transfer buffer size (16 KiB).
+pub const STREAM_CHUNK_BYTES: I64 = 16384
+
+/// Parsed HTTP/1.1 request head (without materializing the full body into memory).
+pub struct ParsedHttp1Head {
+	pub request: edge_core.EdgeRequest
+	pub headerEndBytes: I64
+	pub hasContentLength: Bool
+	pub contentLength: I64
+	pub isChunked: Bool
+}
+
+/// Strictly parses ONLY the HTTP/1.1 request line + headers (enforcing all CL.CL / CL.TE / TE.CL /
+/// obs-fold / CTL / `maxBodyBytes` rules) without waiting for the entire request body to arrive.
+pub fun TryParseHttp1RequestHead(
+	raw: Slice[U8],
+	maxBodyBytes: I64,
+	clientIp: String,
+) -> ?ParsedHttp1Head ! edge_core.EdgeError {
+	match try edge_core.ParseHttp1HeadCore(raw, maxBodyBytes, clientIp) {
+		.Some(h) => .Ok(.Some(ParsedHttp1Head{
+			request: h.request
+			headerEndBytes: h.headerEndBytes
+			hasContentLength: h.hasContentLength
+			contentLength: h.contentLength
+			isChunked: h.isChunked
+		}))
+		.None => .Ok(.None)
+	}
+}
+
+internal fun BuildStreamingUpstreamHead(
+	head: ParsedHttp1Head,
+	upstreamHostPort: String,
+	traceparent: String,
+	forwardedProto: String,
+	trustedProxies: List[String],
+) -> List[U8] {
+	let req = head.request
+	let sb = StringBuilder.WithCapacity(320)
+	sb.Append(req.method)
+	sb.Append(" ")
+	sb.Append(req.target)
+	sb.Append(" HTTP/1.1\r\nHost: ")
+	sb.Append(upstreamHostPort)
+	sb.Append("\r\nConnection: close\r\n")
+	let connHdr = req.Header("connection")
+	let connHopOpt: ?Map[String, Bool] = if edge_routing.HasCustomConnectionTokens(connHdr) {
+		.Some(edge_routing.CollectConnectionHopHeaders(connHdr))
+	} else {
+		.None
+	}
+	let trusted = trustedProxies.Len() > 0 && edge_routing.IsTrustedProxy(req.clientIp, trustedProxies)
+	let proto = if forwardedProto.Len() > 0 {
+		forwardedProto
+	} else {
+		"http"
+	}
+	var xff = req.clientIp
+	var fwd = edge_routing.FormatForwardedElement(req.clientIp, proto)
+	for k in req.headers.Keys() {
+		let isConnHop = match connHopOpt {
+			.Some(m) => m.Has(k)
+			.None => false
+		}
+		if k == "host" || edge_routing.IsHopByHopHeader(k) || isConnHop ||
+				k == "content-length" || k == "x-forwarded-proto" || k == "x-real-ip" ||
+				(traceparent.Len() > 0 && k == "traceparent") {
+			continue
+		}
+		let v = req.headers.GetOr(k, "")
+		if k == "x-forwarded-for" {
+			if trusted && v.Len() > 0 && !edge_core.ContainsCtlOrCrLf(v.Bytes()) {
+				xff = v + ", " + req.clientIp
+			}
+			continue
+		}
+		if k == "forwarded" {
+			if trusted && v.Len() > 0 && !edge_core.ContainsCtlOrCrLf(v.Bytes()) {
+				fwd = v + ", " + fwd
+			}
+			continue
+		}
+		sb.Append(k)
+		sb.Append(": ")
+		sb.Append(v)
+		sb.Append("\r\n")
+	}
+	if traceparent.Len() > 0 && !edge_core.ContainsCtlOrCrLf(traceparent.Bytes()) {
+		sb.Append("traceparent: ")
+		sb.Append(traceparent)
+		sb.Append("\r\n")
+	}
+	sb.Append("X-Forwarded-For: ")
+	sb.Append(xff)
+	sb.Append("\r\nX-Forwarded-Proto: ")
+	sb.Append(proto)
+	sb.Append("\r\nForwarded: ")
+	sb.Append(fwd)
+	sb.Append("\r\nVia: 1.1 edge\r\n")
+	if head.hasContentLength {
+		sb.Append("Content-Length: ")
+		sb.Append(head.contentLength.ToString())
+		sb.Append("\r\n")
+	} else if head.isChunked {
+		sb.Append("Transfer-Encoding: chunked\r\n")
+	}
+	sb.Append("\r\n")
+	let s = sb.Build()
+	let out = List[U8].WithCapacity(s.Len())
+	out.AppendSlice(s.Bytes())
+	out
+}
+
+internal struct ParsedUpstreamRespHead {
+	status: I64
+	headerWire: List[U8]
+	leftover: List[U8]
+	hasContentLength: Bool
+	contentLength: I64
+	isChunked: Bool
+}
+
+@When(BuildTarget.HAS_NET)
+internal fun ReadAndSanitizeUpstreamRespHead(
+	var upConn: net.TcpStream,
+	maxBodyBytes: I64,
+	traceparent: String,
+) -> ParsedUpstreamRespHead ! edge_core.EdgeError {
+	let raw = List[U8].WithCapacity(1024)
+	let delim = "\r\n\r\n".Bytes()
+	var hdrEnd: I64 = -1
+	for hdrEnd < 0 {
+		let rem = 65536 - raw.Len()
+		if rem <= 0 {
+			return .Err(edge_core.EdgeError.New(.UpstreamError, "upstream streaming response headers exceed 64 KiB"))
+		}
+		let chunk = if rem > 4096 { 4096 } else { rem }
+		match upConn.Read(raw, chunk) {
+			.Ok(n) => {
+				if n == 0 {
+					return .Err(edge_core.EdgeError.New(.UpstreamError, "upstream EOF before streaming response headers"))
+				}
+			}
+			.Err(e) => return .Err(edge_core.EdgeError.New(.UpstreamError, "upstream header read failed: " + e.ToString()))
+		}
+		hdrEnd = bytes.FindBytesSlice(raw.AsSlice(), delim)
+	}
+	let rawSlice = raw.AsSlice()
+	let meta = try edge_routing.ParseUpstreamHeadBlock(rawSlice, hdrEnd, maxBodyBytes)
+
+	let sb = StringBuilder.WithCapacity(512)
+	sb.Append("HTTP/1.1 ")
+	sb.Append(meta.status.ToString())
+	sb.Append(" ")
+	sb.Append(edge_core.HttpReasonPhrase(meta.status))
+	sb.Append("\r\n")
+	for k in meta.headers.Keys() {
+		sb.Append(k)
+		sb.Append(": ")
+		sb.Append(meta.headers.GetOr(k, ""))
+		sb.Append("\r\n")
+	}
+	if meta.seenCl {
+		sb.Append("Content-Length: ")
+		sb.Append(meta.expectedCl.ToString())
+		sb.Append("\r\n")
+	} else if meta.isChunked {
+		sb.Append("Transfer-Encoding: chunked\r\n")
+	}
+	sb.Append("X-Cache: BYPASS\r\nX-Edge-Stream: true\r\n")
+	if traceparent.Len() > 0 && !edge_core.ContainsCtlOrCrLf(traceparent.Bytes()) {
+		sb.Append("traceparent: ")
+		sb.Append(traceparent)
+		sb.Append("\r\n")
+	}
+	sb.Append("Connection: close\r\n\r\n")
+
+	let headStr = sb.Build()
+	let headerWire = List[U8].WithCapacity(headStr.Len())
+	headerWire.AppendSlice(headStr.Bytes())
+	let bodyStart = hdrEnd + 4
+	let remLen = raw.Len() - bodyStart
+	let leftover = List[U8].WithCapacity(remLen)
+	if remLen > 0 {
+		leftover.AppendSlice(rawSlice[bodyStart..raw.Len()])
+	}
+	.Ok(ParsedUpstreamRespHead{
+		status: meta.status
+		headerWire: headerWire
+		leftover: leftover
+		hasContentLength: meta.seenCl
+		contentLength: if meta.seenCl { meta.expectedCl } else { 0 }
+		isChunked: meta.isChunked
+	})
+}

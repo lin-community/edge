@@ -1,0 +1,125 @@
+//! Production TLS 1.3 (+mTLS), GM/T 0024-2014 dual-certificate TLCP 1.1, and UDP HTTP/3
+//! listener facades bound to `EdgeEngine`.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import quic
+import edge.core as edge_core
+import edge.tls as edge_tls
+
+fun MakeTlsEngineHooks(engine: EdgeEngine) -> edge_tls.TlsEngineHooks {
+	let eng = engine
+	edge_tls.TlsEngineHooks{
+		certs: engine.certs
+		configStore: engine.configStore
+		metrics: engine.metrics
+		tracer: engine.tracer
+		wsLimits: engine.wsLimits
+		resolveUpstream: (path: String) => eng.ResolveUpstreamRoute(path)
+		handleRequest: (req: edge_core.EdgeRequest, proto: String) => eng.HandleRequestWithProto(req, proto)
+	}
+}
+
+/// Production TLS 1.3 (+ optional mTLS) listener bound to an `EdgeEngine`.
+pub struct EdgeTlsServer {
+	inner: edge_tls.Tls13Listener
+}
+
+def EdgeTlsServer {
+	pub fun Bind(engine: EdgeEngine, listenAddr: String) -> EdgeTlsServer ! edge_core.EdgeError {
+		let ln = try edge_tls.Tls13Listener.Bind(MakeTlsEngineHooks(engine), listenAddr)
+		.Ok(EdgeTlsServer{ inner: ln })
+	}
+
+	pub fun Port(self) -> U16 {
+		self.inner.Port()
+	}
+
+	pub fun StartBackground(self) {
+		self.inner.StartBackground()
+	}
+
+	pub fun ServeLoop(self) {
+		self.inner.ServeLoop()
+	}
+
+	pub fun Shutdown(self) {
+		self.inner.Shutdown()
+	}
+
+	pub fun ActiveRequests(self) -> I64 {
+		self.inner.ActiveRequests()
+	}
+
+	pub fun ShutdownAndDrain(self, timeoutMs: I64) -> Bool {
+		self.inner.ShutdownAndDrain(timeoutMs)
+	}
+}
+
+/// Production GM/T 0024-2014 dual-certificate TLCP 1.1 listener bound to an `EdgeEngine`.
+pub struct EdgeTlcpServer {
+	inner: edge_tls.TlcpListener
+}
+
+def EdgeTlcpServer {
+	pub fun Bind(engine: EdgeEngine, listenAddr: String) -> EdgeTlcpServer ! edge_core.EdgeError {
+		let ln = try edge_tls.TlcpListener.Bind(MakeTlsEngineHooks(engine), listenAddr)
+		.Ok(EdgeTlcpServer{ inner: ln })
+	}
+
+	pub fun Port(self) -> U16 {
+		self.inner.Port()
+	}
+
+	pub fun StartBackground(self) {
+		self.inner.StartBackground()
+	}
+
+	pub fun ServeLoop(self) {
+		self.inner.ServeLoop()
+	}
+
+	pub fun Shutdown(self) {
+		self.inner.Shutdown()
+	}
+}
+
+/// Production UDP HTTP/3 over QUIC v1 listener bound to an `EdgeEngine`.
+pub struct EdgeH3Server {
+	inner: edge_tls.H3Listener
+}
+
+def EdgeH3Server {
+	pub fun Bind(
+		engine: EdgeEngine,
+		listenAddr: String,
+		quicCfg: quic.QuicConfig,
+	) -> EdgeH3Server ! edge_core.EdgeError {
+		let eng = engine
+		let hooks = edge_tls.H3EngineHooks{
+			handleRequest: (req: edge_core.EdgeRequest, proto: String) => eng.HandleRequestWithProto(req, proto)
+		}
+		let ln = try edge_tls.H3Listener.Bind(hooks, listenAddr, quicCfg)
+		.Ok(EdgeH3Server{ inner: ln })
+	}
+
+	pub fun Port(self) -> U16 {
+		self.inner.Port()
+	}
+
+	pub fun AltSvcHeader(self, maxAgeSec: I64) -> String {
+		self.inner.AltSvcHeader(maxAgeSec)
+	}
+
+	pub fun StartBackground(self) {
+		self.inner.StartBackground()
+	}
+
+	pub fun ServeLoop(self) {
+		self.inner.ServeLoop()
+	}
+
+	pub fun Shutdown(self) {
+		self.inner.Shutdown()
+	}
+}

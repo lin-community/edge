@@ -147,37 +147,29 @@ jobs:
           print("Pure-Lin boundary & SAFETY scan passed.")
           PY
 
-      - name: Source file size ratchet (<=600L + legacy non-regression)
+      - name: Source file size hard gate (<=600L)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           python3 - <<'PY'
           import pathlib, sys
-          ALLOWLIST = {
-              "src/cache/cdn_cache.lin": 610,
-              "src/core/security.lin": 927,
-              "src/edge_test.lin": 691,
-              "src/proxy/stream_proxy.lin": 785,
-              "src/routing/upstream.lin": 1421,
-              "src/server/server.lin": 978,
-              "src/server/smart_ingress.lin": 819,
-              "src/v02_features_test.lin": 1066,
-              "src/v03_phase_b_test.lin": 981,
-          }
+          MAX_LINES = 600
           bad = []
+          max_seen = 0
           for p in sorted(pathlib.Path(".").rglob("*.lin")):
               parts = p.relative_to(".").parts
               if ".lin" in parts or ".git" in parts:
                   continue
               rel = p.relative_to(".").as_posix()
               n = len(p.read_text(encoding="utf-8").splitlines())
-              limit = ALLOWLIST.get(rel, 600)
-              if n > limit:
-                  bad.append(f"{rel}: {n} > {limit}")
+              if n > max_seen:
+                  max_seen = n
+              if n > MAX_LINES:
+                  bad.append(f"{rel}: {n} > {MAX_LINES}")
           if bad:
-              print("ERROR: .lin file line-limit regression:")
+              print("ERROR: .lin file exceeds hard 600-line limit:")
               for b in bad:
                   print(" ", b)
               sys.exit(1)
-          print("Line-limit ratchet passed (no new >600L files, no legacy growth).")
+          print(f"Hard <=600L gate passed (max file = {max_seen}L).")
           PY

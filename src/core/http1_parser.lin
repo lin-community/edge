@@ -1,0 +1,393 @@
+//! Zero-trust single-pass HTTP/1.1 anti-smuggling request parser enforcing RFC 9112
+//! framing limits, CL.CL/CL.TE/TE.CL rejection, obs-fold & CTL blocking, and chunked decoding.
+
+import bytes
+import std.strings
+
+/// Hard limit on request-line length in bytes.
+pub const MAX_REQUEST_LINE_BYTES: I64 = 8192
+
+/// Hard limit on total header count per request.
+pub const MAX_HEADERS: I64 = 64
+
+/// Hard limit on single header line length in bytes.
+pub const MAX_HEADER_LINE_BYTES: I64 = 8192
+
+/// Default hard limit on request body bytes (4 MiB).
+pub const DEFAULT_MAX_BODY_BYTES: I64 = 4_194_304
+
+/// Parsed HTTP/1.1 frame outcome with exact consumed byte length (for Keep-Alive pipelining).
+pub struct ParsedHttp1 {
+	pub request: EdgeRequest
+	pub consumedBytes: I64
+}
+
+/// Internal parsed HTTP/1.1 head shared between `ParseHttp1Request` and streaming `TryParseHttp1RequestHead`.
+internal struct ParsedHttp1HeadCore {
+	internal request: EdgeRequest
+	internal headerEndBytes: I64
+	internal hasContentLength: Bool
+	internal contentLength: I64
+	internal isChunked: Bool
+}
+
+/// Single-pass strict HTTP/1.1 request-line + header parser enforcing all RFC 9112 anti-smuggling
+/// invariants (CL.CL, CL.TE, TE.CL, obs-fold, CTL/NUL, duplicate Host, framing limits).
+internal fun ParseHttp1HeadCore(
+	raw: Slice[U8],
+	maxBodyBytes: I64,
+	clientIp: String,
+) -> ?ParsedHttp1HeadCore ! EdgeError {
+	let total = raw.Len()
+	if total == 0 {
+		return .Ok(.None)
+	}
+	let headerEnd = bytes.FindBytesSlice(raw, "\r\n\r\n".Bytes())
+	if headerEnd < 0 {
+		if total > MAX_REQUEST_LINE_BYTES + MAX_HEADERS * 256 {
+			return .Err(EdgeError.New(.BadRequest, "HTTP header section exceeds maximum size"))
+		}
+		return .Ok(.None)
+	}
+
+	// Single-pass request line scan: find CRLF, reject CTL/NUL, locate SP1/SP2/'?'.
+	var lineEnd: I64 = -1
+	var sp1: I64 = -1
+	var sp2: I64 = -1
+	var qi: I64 = -1
+	var ri: I64 = 0
+	for ri < headerEnd {
+		let b = raw[ri]
+		if b == b'\r' {
+			if ri + 1 <= headerEnd + 1 && raw[ri + 1] == b'\n' {
+				lineEnd = ri
+				break
+			}
+			return .Err(EdgeError.New(.SmugglingBlocked, "control character in HTTP request line"))
+		}
+		if b == 0u8 || b == b'\n' || (b < 0x20u8 && b != b'\t') || b == 0x7Fu8 {
+			return .Err(EdgeError.New(.SmugglingBlocked, "control character in HTTP request line"))
+		}
+		if b == b' ' {
+			if sp1 < 0 {
+				sp1 = ri
+			} else if sp2 < 0 {
+				sp2 = ri
+			}
+		} else if b == b'?' && sp1 >= 0 && sp2 < 0 && qi < 0 {
+			qi = ri
+		}
+		ri += 1
+	}
+	if lineEnd < 0 {
+		lineEnd = headerEnd
+	}
+	if lineEnd <= 0 || lineEnd > MAX_REQUEST_LINE_BYTES {
+		return .Err(EdgeError.New(.BadRequest, "invalid or oversized HTTP request line"))
+	}
+	if sp1 <= 0 || sp2 <= sp1 + 1 || lineEnd - sp2 <= 1 {
+		return .Err(EdgeError.New(.BadRequest, "malformed HTTP request line"))
+	}
+	let methodSlice = raw[0..sp1]
+	if methodSlice.Len() > 16 {
+		return .Err(EdgeError.New(.BadRequest, "empty or invalid HTTP method/target"))
+	}
+	let method = match MatchKnownMethod(methodSlice) {
+		.Some(m) => m
+		.None => {
+			var mi: I64 = 0
+			for mi < methodSlice.Len() {
+				if !IsHttpTokenByte(methodSlice[mi]) {
+					return .Err(EdgeError.New(.BadRequest, "illegal character in HTTP method"))
+				}
+				mi += 1
+			}
+			String.FromBytes(methodSlice)
+		}
+	}
+	let version = match MatchKnownVersion(raw[sp2 + 1..lineEnd]) {
+		.Some(v) => v
+		.None => return .Err(EdgeError.New(.BadRequest, "unsupported HTTP version"))
+	}
+	let target = String.FromBytes(raw[sp1 + 1..sp2])
+	let path = if qi >= 0 {
+		String.FromBytes(raw[sp1 + 1..qi])
+	} else {
+		target
+	}
+	let query = if qi >= 0 {
+		String.FromBytes(raw[qi + 1..sp2])
+	} else {
+		""
+	}
+
+	// Single-pass strict header scanner.
+	let headers: Map[String, String] = [:]
+	var pos = lineEnd + 2
+	var headerCount: I64 = 0
+	var seenHost = false
+	var seenCl = false
+	var contentLen: I64 = 0
+	var seenTe = false
+	var isChunked = false
+	var connRaw = ""
+
+	for pos < headerEnd {
+		headerCount += 1
+		if headerCount > MAX_HEADERS {
+			return .Err(EdgeError.New(.BadRequest, "too many HTTP headers"))
+		}
+		let firstB = raw[pos]
+		if firstB == b' ' || firstB == b'\t' {
+			return .Err(EdgeError.New(.SmugglingBlocked, "obs-fold header continuation rejected"))
+		}
+		var colonIdx: I64 = -1
+		var nextEnd: I64 = -1
+		var idx = pos
+		let scanLim = if headerEnd - pos > MAX_HEADER_LINE_BYTES + 2 {
+			pos + MAX_HEADER_LINE_BYTES + 2
+		} else {
+			headerEnd
+		}
+		for idx < scanLim {
+			let b = raw[idx]
+			if b == b'\r' {
+				if idx + 1 <= headerEnd + 1 && raw[idx + 1] == b'\n' {
+					nextEnd = idx
+					break
+				}
+				return .Err(EdgeError.New(.SmugglingBlocked, "control/NUL byte inside HTTP header"))
+			}
+			if b == 0u8 || b == b'\n' || (b < 0x20u8 && b != b'\t') || b == 0x7Fu8 {
+				return .Err(EdgeError.New(.SmugglingBlocked, "control/NUL byte inside HTTP header"))
+			}
+			if colonIdx < 0 {
+				if b == b':' {
+					colonIdx = idx
+				} else if !IsHttpTokenByte(b) {
+					return .Err(EdgeError.New(.SmugglingBlocked, "invalid character in HTTP header name"))
+				}
+			}
+			idx += 1
+		}
+		if nextEnd < 0 {
+			if idx == headerEnd {
+				nextEnd = headerEnd
+			} else {
+				return .Err(EdgeError.New(.BadRequest, "HTTP header line exceeds limit"))
+			}
+		}
+		if nextEnd - pos > MAX_HEADER_LINE_BYTES {
+			return .Err(EdgeError.New(.BadRequest, "HTTP header line exceeds limit"))
+		}
+		if nextEnd == pos {
+			return .Err(EdgeError.New(.SmugglingBlocked, "obs-fold header continuation rejected"))
+		}
+		if colonIdx <= pos {
+			return .Err(EdgeError.New(.BadRequest, "HTTP header missing colon"))
+		}
+		let nameSlice = raw[pos..colonIdx]
+		let nameLower = match MatchKnownLowerHeader(nameSlice) {
+			.Some(k) => k
+			.None => String.FromBytes(nameSlice).ToAsciiLower()
+		}
+		var vs = colonIdx + 1
+		var ve = nextEnd
+		for vs < ve && (raw[vs] == b' ' || raw[vs] == b'\t') {
+			vs += 1
+		}
+		for ve > vs && (raw[ve - 1] == b' ' || raw[ve - 1] == b'\t') {
+			ve -= 1
+		}
+		let valSlice = raw[vs..ve]
+
+		if nameLower == "content-length" {
+			if seenCl {
+				return .Err(EdgeError.New(.SmugglingBlocked, "duplicate Content-Length header rejected (CL.CL)"))
+			}
+			if seenTe {
+				return .Err(EdgeError.New(.SmugglingBlocked, "Transfer-Encoding + Content-Length rejected (TE.CL)"))
+			}
+			match ParseStrictDecimalBytes(valSlice) {
+				.Some(cl) => {
+					if cl > maxBodyBytes {
+						return .Err(EdgeError.New(.PayloadTooLarge, "Content-Length exceeds maxBodyBytes"))
+					}
+					seenCl = true
+					contentLen = cl
+				}
+				.None => return .Err(EdgeError.New(.SmugglingBlocked, "invalid Content-Length value"))
+			}
+		} else if nameLower == "transfer-encoding" {
+			if seenCl {
+				return .Err(EdgeError.New(.SmugglingBlocked, "Content-Length + Transfer-Encoding rejected (CL.TE)"))
+			}
+			if seenTe {
+				return .Err(EdgeError.New(.SmugglingBlocked, "duplicate Transfer-Encoding header rejected"))
+			}
+			if !AsciiEqLower(valSlice, "chunked") {
+				return .Err(EdgeError.New(.SmugglingBlocked, "unsupported or obfuscated Transfer-Encoding rejected"))
+			}
+			seenTe = true
+			isChunked = true
+		} else if nameLower == "host" {
+			if seenHost {
+				return .Err(EdgeError.New(.SmugglingBlocked, "duplicate Host header rejected"))
+			}
+			seenHost = true
+		}
+
+		let val = if nameLower == "connection" {
+			match MatchKnownConnValue(valSlice) {
+				.Some(cv) => cv
+				.None => String.FromBytes(valSlice)
+			}
+		} else {
+			String.FromBytes(valSlice)
+		}
+		if nameLower == "connection" {
+			if connRaw.Len() == 0 {
+				connRaw = val
+			} else {
+				connRaw = connRaw + ", " + val
+			}
+		}
+		if headerCount == 1 {
+			headers.Set(nameLower, val)
+		} else {
+			match headers.Get(nameLower) {
+				.Some(prev) => headers.Set(nameLower, prev + ", " + val)
+				.None => headers.Set(nameLower, val)
+			}
+		}
+		pos = nextEnd + 2
+	}
+
+	if version == "HTTP/1.1" && !seenHost {
+		return .Err(EdgeError.New(.BadRequest, "HTTP/1.1 request missing Host header"))
+	}
+
+	let keepAlive = if version == "HTTP/1.1" {
+		if connRaw.Len() == 0 || connRaw == "keep-alive" {
+			true
+		} else if connRaw == "close" {
+			false
+		} else {
+			!connRaw.ToAsciiLower().Contains("close")
+		}
+	} else {
+		connRaw == "keep-alive" || connRaw.ToAsciiLower().Contains("keep-alive")
+	}
+
+	.Ok(.Some(ParsedHttp1HeadCore{
+		request: EdgeRequest{
+			method: method
+			target: target
+			path: path
+			query: query
+			version: version
+			headers: headers
+			body: []
+			keepAlive: keepAlive
+			clientIp: clientIp
+		}
+		headerEndBytes: headerEnd + 4
+		hasContentLength: seenCl
+		contentLength: contentLen
+		isChunked: isChunked
+	}))
+}
+
+/// Strictly parses one HTTP/1.1 request from `raw`, enforcing anti-smuggling rules:
+/// - Rejects duplicate `Content-Length` headers (CL.CL)
+/// - Rejects coexistence of `Transfer-Encoding` and `Content-Length` (CL.TE / TE.CL)
+/// - Rejects unsupported/obfuscated `Transfer-Encoding` values (only exact `"chunked"`)
+/// - Rejects CR/LF/NUL/CTL injection in request line and headers
+/// - Enforces header count, header line length, and `maxBodyBytes` limits
+/// Returns `.Ok(.None)` if more bytes are needed from the socket, `.Ok(.Some(parsed))` on complete request.
+pub fun ParseHttp1Request(raw: Slice[U8], maxBodyBytes: I64, clientIp: String) -> ?ParsedHttp1 ! EdgeError {
+	let head = match try ParseHttp1HeadCore(raw, maxBodyBytes, clientIp) {
+		.Some(h) => h
+		.None => return .Ok(.None)
+	}
+	let total = raw.Len()
+	let bodyStart = head.headerEndBytes
+	var req = head.request
+	var consumed = bodyStart
+
+	if head.isChunked {
+		let maxChunkWire = maxBodyBytes * 2 + 4096
+		if total - bodyStart > maxChunkWire {
+			return .Err(EdgeError.New(.PayloadTooLarge, "chunked request exceeds raw framing budget"))
+		}
+		let body = List[U8].WithCapacity(256)
+		var cur = bodyStart
+		var chunkCount: I64 = 0
+		for true {
+			let szEnd = FindCrlfFrom(raw, cur)
+			if szEnd < 0 {
+				if total - cur > 64 {
+					return .Err(EdgeError.New(.SmugglingBlocked, "oversized chunk size line"))
+				}
+				return .Ok(.None)
+			}
+			var ts = cur
+			var te = szEnd
+			var si = cur
+			for si < szEnd {
+				if raw[si] == b';' {
+					te = si
+					break
+				}
+				si += 1
+			}
+			for ts < te && (raw[ts] == b' ' || raw[ts] == b'\t') {
+				ts += 1
+			}
+			for te > ts && (raw[te - 1] == b' ' || raw[te - 1] == b'\t') {
+				te -= 1
+			}
+			let chunkSz = match ParseHexBytes(raw[ts..te]) {
+				.Some(n) => n
+				.None => return .Err(EdgeError.New(.SmugglingBlocked, "invalid chunked encoding size"))
+			}
+			cur = szEnd + 2
+			if chunkSz == 0 {
+				if total - cur < 2 {
+					return .Ok(.None)
+				}
+				if raw[cur] != b'\r' || raw[cur + 1] != b'\n' {
+					return .Err(EdgeError.New(.SmugglingBlocked, "malformed chunked terminator"))
+				}
+				consumed = cur + 2
+				break
+			}
+			chunkCount += 1
+			if chunkCount > 8192 {
+				return .Err(EdgeError.New(.PayloadTooLarge, "chunked request exceeds maximum chunk count"))
+			}
+			if maxBodyBytes - body.Len() < chunkSz {
+				return .Err(EdgeError.New(.PayloadTooLarge, "chunked body exceeds maxBodyBytes"))
+			}
+			if total - cur < chunkSz + 2 {
+				return .Ok(.None)
+			}
+			body.AppendSlice(raw[cur..cur + chunkSz])
+			if raw[cur + chunkSz] != b'\r' || raw[cur + chunkSz + 1] != b'\n' {
+				return .Err(EdgeError.New(.SmugglingBlocked, "missing CRLF after chunk payload"))
+			}
+			cur += chunkSz + 2
+		}
+		req.body = body
+	} else if head.hasContentLength && head.contentLength > 0 {
+		if total - bodyStart < head.contentLength {
+			return .Ok(.None)
+		}
+		let body = List[U8].WithCapacity(head.contentLength)
+		body.AppendSlice(raw[bodyStart..bodyStart + head.contentLength])
+		req.body = body
+		consumed = bodyStart + head.contentLength
+	}
+
+	.Ok(.Some(ParsedHttp1{ request: req; consumedBytes: consumed }))
+}

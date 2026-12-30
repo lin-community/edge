@@ -1,0 +1,454 @@
+//! WebSocket reverse proxy, bounded 2 MiB streaming body proxy, and gRPC frame/trailer proxy tests.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.net
+import std.strings
+import std.testing
+import std.time
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV02WebSocketReverseProxyAndGuards(t: ^testing.Test) {
+	// Unit guard checks: invalid Sec-WebSocket-Key & oversize frame header
+	let badWs = EdgeRequest.Simple("GET", "/ws")
+	badWs.headers.Set("upgrade", "websocket")
+	badWs.headers.Set("connection", "Upgrade")
+	badWs.headers.Set("sec-websocket-key", "not-24-chars")
+	badWs.headers.Set("sec-websocket-version", "13")
+	t.Assert(ValidateWebSocketUpgrade(badWs).IsErr())
+
+	// Oversize RFC 6455 16-bit extended frame length > maxFrameBytes(1024)
+	let bigFrameHdr: List[U8] = [0x82u8, 0x7Eu8, 0x10u8, 0x00u8] // 4096 bytes
+	t.Assert(ValidateWsFrameHeader(bigFrameHdr.AsSlice(), 1024).IsErr())
+
+	// Start loopback WebSocket echo upstream server
+	var wsUpLn = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer wsUpLn.Close()
+	let wsUpPort = wsUpLn.Port() as I64
+
+	let upTask = spawn {
+		var c = match wsUpLn.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		defer c.Close()
+		c.SetReadTimeout(time.Duration.FromMillis(5000))
+		let hdrBuf = List[U8].WithCapacity(1024)
+		for !String.FromBytes(hdrBuf.AsSlice()).Contains("\r\n\r\n") {
+			match c.Read(hdrBuf, 1024) {
+				.Ok(n) => if n == 0 {
+					return false
+				}
+				.Err(_) => return false
+			}
+		}
+		let reqStr = String.FromBytes(hdrBuf.AsSlice())
+		if !reqStr.Contains("Upgrade: websocket") ||
+				!reqStr.Contains("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==") {
+			return false
+		}
+		let resp101 = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+		if !WriteAllTcp(var c, resp101.Bytes()) {
+			return false
+		}
+		// Echo one small unmasked text frame back to client
+		let frameBuf = List[U8].WithCapacity(64)
+		match c.Read(frameBuf, 64) {
+			.Ok(n) => {
+				if n <= 0 {
+					return false
+				}
+				_ = WriteAllTcp(var c, frameBuf.AsSlice())
+				true
+			}
+			.Err(_) => false
+		}
+	}
+
+	var cfg = EdgeConfig.Default()
+	cfg.allowLoopbackUpstreams = true
+	cfg.wsIdleTimeoutMs = 2000
+	cfg.upstreams = [
+		UpstreamPoolConfig{
+			name: "ws-pool"
+			policy: .WeightedRoundRobin
+			targets: [UpstreamTarget{ host: "127.0.0.1"; port: wsUpPort; weight: 1 }]
+		},
+	]
+	cfg.routes = [
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/ws"
+			target: .Upstream("ws-pool")
+			cacheTtlSec: 0
+		},
+	]
+	let engine = match EdgeEngine.New(cfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let srv = match EdgeServer.Bind(engine, "127.0.0.1:0") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let port = srv.Port()
+	srv.StartBackground()
+	defer srv.Shutdown()
+
+	// 1. Valid WebSocket upgrade + bidirectional frame echo
+	var cli = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer cli.Close()
+	cli.SetReadTimeout(time.Duration.FromMillis(5000))
+
+	let wsReq = "GET /ws/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	t.Assert(WriteAllTcp(var cli, wsReq.Bytes()))
+
+	let rx = List[U8].WithCapacity(512)
+	for !String.FromBytes(rx.AsSlice()).Contains("\r\n\r\n") {
+		match cli.Read(rx, 512) {
+			.Ok(n) => if n == 0 {
+				break
+			}
+			.Err(_) => break
+		}
+	}
+	let hsResp = String.FromBytes(rx.AsSlice())
+	t.Assert(hsResp.Contains("101 Switching Protocols"))
+	t.Assert(hsResp.Contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
+
+	// Send RFC 6455 small text frame: FIN|TEXT (0x81), len=5, "hello"
+	let wsFrame: List[U8] = [0x81u8, 0x05u8, b'h', b'e', b'l', b'l', b'o']
+	t.Assert(WriteAllTcp(var cli, wsFrame.AsSlice()))
+
+	let echoBuf = List[U8].WithCapacity(64)
+	match cli.Read(echoBuf, 64) {
+		.Ok(n) => {
+			t.Equal(n, 7)
+			t.Assert(echoBuf.AsSlice() == wsFrame.AsSlice())
+		}
+		.Err(e) => t.Fail("ws echo read failed: " + e.ToString())
+	}
+	cli.Close()
+	t.Assert(upTask.Join())
+
+	// 2. Malformed Sec-WebSocket-Key through live EdgeServer rejected with 400
+	var badCli = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer badCli.Close()
+	badCli.SetReadTimeout(time.Duration.FromMillis(3000))
+	let badWsWire = "GET /ws/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: badkey\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	t.Assert(WriteAllTcp(var badCli, badWsWire.Bytes()))
+	let badResp = String.FromBytes(ReadHttpFromTcp(var badCli, 2048).AsSlice())
+	t.Assert(badResp.Contains("HTTP/1.1 400"))
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV02StreamingLargeBody2MiBAndOversizeCap(t: ^testing.Test) {
+	let payloadSize: I64 = 2_097_152 // 2 MiB
+	let payload = List[U8].WithCapacity(payloadSize)
+	var pi: I64 = 0
+	for pi < payloadSize {
+		payload.Push((pi * 31 + 7 & 0xFF) as U8)
+		pi += 1
+	}
+
+	// Start loopback streaming echo upstream that reads 2 MiB and echoes 2 MiB back
+	var upLn = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer upLn.Close()
+	let upPort = upLn.Port() as I64
+
+	let upTask = spawn {
+		var c = match upLn.Accept() {
+			.Ok(s) => s
+			.Err(_) => return -1
+		}
+		defer c.Close()
+		c.SetReadTimeout(time.Duration.FromMillis(15000))
+		c.SetWriteTimeout(time.Duration.FromMillis(15000))
+
+		let hdr = List[U8].WithCapacity(2048)
+		var hdrEnd: I64 = -1
+		for hdrEnd < 0 {
+			match c.Read(hdr, 2048) {
+				.Ok(n) => if n == 0 {
+					return -2
+				}
+				.Err(_) => return -3
+			}
+			let s = String.FromBytes(hdr.AsSlice())
+			if let .Some(idx) = s.IndexOf("\r\n\r\n") {
+				hdrEnd = idx
+			}
+		}
+		let received = List[U8].WithCapacity(payloadSize)
+		let bodyStart = hdrEnd + 4
+		if hdr.Len() > bodyStart {
+			received.AppendSlice(hdr.AsSlice()[bodyStart..hdr.Len()])
+		}
+		for received.Len() < payloadSize {
+			let rem = payloadSize - received.Len()
+			let want = if rem > 32768 { 32768 } else { rem }
+			match c.Read(received, want) {
+				.Ok(n) => if n == 0 {
+					break
+				}
+				.Err(_) => break
+			}
+		}
+		let respHead = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: " +
+			received.Len().ToString() + "\r\nConnection: close\r\n\r\n"
+		if !WriteAllTcp(var c, respHead.Bytes()) {
+			return -4
+		}
+		if !WriteAllTcp(var c, received.AsSlice()) {
+			return -5
+		}
+		received.Len()
+	}
+
+	var cfg = EdgeConfig.Default()
+	cfg.allowLoopbackUpstreams = true
+	cfg.maxBodyBytes = 4_194_304 // 4 MiB limit
+	cfg.streamThresholdBytes = 262_144 // 256 KiB streaming threshold
+	cfg.upstreams = [
+		UpstreamPoolConfig{
+			name: "blob"
+			policy: .WeightedRoundRobin
+			targets: [UpstreamTarget{ host: "127.0.0.1"; port: upPort; weight: 1 }]
+		},
+	]
+	cfg.routes = [
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/upload/"
+			target: .Upstream("blob")
+			cacheTtlSec: 0
+		},
+	]
+	let engine = match EdgeEngine.New(cfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let srv = match EdgeServer.Bind(engine, "127.0.0.1:0") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let port = srv.Port()
+	srv.StartBackground()
+	defer srv.Shutdown()
+
+	// 1. Stream 2 MiB POST -> verify byte-for-byte identical 2 MiB response + X-Edge-Stream: true
+	var cli = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer cli.Close()
+	cli.SetReadTimeout(time.Duration.FromMillis(15000))
+	cli.SetWriteTimeout(time.Duration.FromMillis(15000))
+
+	let reqHead = "POST /upload/big.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
+		payloadSize.ToString() + "\r\nConnection: close\r\n\r\n"
+	t.Assert(WriteAllTcp(var cli, reqHead.Bytes()))
+	t.Assert(WriteAllTcp(var cli, payload.AsSlice()))
+
+	let fullResp = ReadHttpFromTcp(var cli, payloadSize + 4096)
+	let delim = "\r\n\r\n".Bytes()
+	var splitPos: I64 = -1
+	var si: I64 = 0
+	for si <= fullResp.Len() - 4 {
+		if fullResp[si] == delim[0] && fullResp[si + 1] == delim[1] &&
+				fullResp[si + 2] == delim[2] && fullResp[si + 3] == delim[3] {
+			splitPos = si
+			break
+		}
+		si += 1
+	}
+	t.Assert(splitPos > 0)
+	let respHeaders = String.FromBytes(fullResp.AsSlice()[0..splitPos])
+	t.Assert(respHeaders.Contains("HTTP/1.1 200 OK"))
+	t.Assert(respHeaders.Contains("X-Edge-Stream: true"))
+	let echoedBody = fullResp.AsSlice()[splitPos + 4..fullResp.Len()]
+	t.Equal(echoedBody.Len(), payloadSize)
+	t.Assert(echoedBody == payload.AsSlice())
+	t.Equal(upTask.Join(), payloadSize)
+
+	// 2. Oversize Content-Length (> 4 MiB) rejected immediately with 413 before buffering
+	var bigCli = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer bigCli.Close()
+	bigCli.SetReadTimeout(time.Duration.FromMillis(3000))
+	let overReq = "POST /upload/too-big.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5000000\r\nConnection: close\r\n\r\n"
+	t.Assert(WriteAllTcp(var bigCli, overReq.Bytes()))
+	let overResp = String.FromBytes(ReadHttpFromTcp(var bigCli, 2048).AsSlice())
+	t.Assert(overResp.Contains("HTTP/1.1 413"))
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV02GrpcFrameProxyAndTrailerPassthrough(t: ^testing.Test) {
+	// 1. Unit checks: 5-byte gRPC frame codec + fail-closed invalid flag / oversize / truncated
+	let msg = "hello-grpc-proto".Bytes()
+	let framed = match EncodeGrpcFrame(false, msg, 1024) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(framed.Len(), 5 + msg.Len())
+	let dec = match DecodeGrpcFrames(framed.AsSlice(), 1024) {
+		.Ok(fs) => fs
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(dec.Len(), 1)
+	t.Equal(dec[0].compressed, false)
+	t.Assert(dec[0].payload.AsSlice() == msg)
+
+	// Invalid compression flag (2) must fail closed
+	let badFlag: List[U8] = [2u8, 0u8, 0u8, 0u8, 1u8, b'a']
+	t.Assert(DecodeGrpcFrames(badFlag.AsSlice(), 1024).IsErr())
+	// Oversize frame must fail closed
+	t.Assert(DecodeGrpcFrames(framed.AsSlice(), 4).IsErr())
+	// Truncated frame must fail closed
+	t.Assert(DecodeGrpcFrames(framed.AsSlice()[0..framed.Len() - 1], 1024).IsErr())
+
+	// 2. Live loopback gRPC upstream returning chunked 5-byte frame + RFC 9112 grpc-status/grpc-message trailers
+	var grpcLn = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer grpcLn.Close()
+	let grpcPort = grpcLn.Port() as I64
+
+	let respFrame = match EncodeGrpcFrame(false, "reply-payload".Bytes(), 1024) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let grpcTask = spawn {
+		var c = match grpcLn.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		defer c.Close()
+		c.SetReadTimeout(time.Duration.FromMillis(5000))
+		let inBuf = List[U8].WithCapacity(1024)
+		for !String.FromBytes(inBuf.AsSlice()).Contains("\r\n\r\n") {
+			match c.Read(inBuf, 1024) {
+				.Ok(n) => if n == 0 {
+					return false
+				}
+				.Err(_) => return false
+			}
+		}
+		let inStr = String.FromBytes(inBuf.AsSlice()).ToAsciiLower()
+		if !inStr.Contains("content-type: application/grpc") || !inStr.Contains("te: trailers") {
+			return false
+		}
+		// Chunked response with 5-byte gRPC frame + trailers (grpc-status + grpc-message)
+		let chunkHex = "12" // 18 bytes = 5 + 13 ("reply-payload")
+		let head = "HTTP/1.1 200 OK\r\nContent-Type: application/grpc+proto\r\nTransfer-Encoding: chunked\r\nTrailer: grpc-status, grpc-message\r\n\r\n" +
+			chunkHex + "\r\n"
+		let tail = "\r\n0\r\ngrpc-status: 7\r\ngrpc-message: permission%20denied\r\n\r\n"
+		_ = WriteAllTcp(var c, head.Bytes())
+		_ = WriteAllTcp(var c, respFrame.AsSlice())
+		_ = WriteAllTcp(var c, tail.Bytes())
+		true
+	}
+
+	var cfg = EdgeConfig.Default()
+	cfg.allowLoopbackUpstreams = true
+	cfg.upstreams = [
+		UpstreamPoolConfig{
+			name: "grpc-svc"
+			policy: .WeightedRoundRobin
+			targets: [UpstreamTarget{ host: "127.0.0.1"; port: grpcPort; weight: 1 }]
+		},
+	]
+	cfg.routes = [
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/demo.EchoService/"
+			target: .Upstream("grpc-svc")
+			cacheTtlSec: 60
+		},
+	]
+	let engine = match EdgeEngine.New(cfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Valid gRPC request through EdgeEngine
+	let gReq = EdgeRequest.Simple("POST", "/demo.EchoService/SayHello")
+	gReq.headers.Set("content-type", "application/grpc+proto")
+	gReq.body.AppendAll(framed)
+	let gResp = engine.HandleRequest(gReq)
+	t.Equal(gResp.status, 200)
+	t.Equal(gResp.headers.GetOr("grpc-status", ""), "7")
+	t.Equal(gResp.headers.GetOr("grpc-message", ""), "permission%20denied")
+	t.Assert(gResp.body.AsSlice() == respFrame.AsSlice())
+	t.Assert(grpcTask.Join())
+
+	// Malformed inbound gRPC frame rejected fail-closed with 400 before hitting upstream
+	let badGReq = EdgeRequest.Simple("POST", "/demo.EchoService/SayHello")
+	badGReq.headers.Set("content-type", "application/grpc")
+	badGReq.body.AppendAll(badFlag)
+	let badGResp = engine.HandleRequest(badGReq)
+	t.Equal(badGResp.status, 400)
+}

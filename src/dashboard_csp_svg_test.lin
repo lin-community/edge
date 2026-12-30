@@ -1,0 +1,102 @@
+//! Security and rendering tests for the zero-CDN ops dashboard (SVG/icons/chart/CSP/XSS).
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.strings
+import std.testing
+
+@Test
+pub fun TestV03ZeroCdnDashboardSvgIconsChartAndCspXss(t: ^testing.Test) {
+	var cfg = EdgeConfig.Default()
+	cfg.allowLoopbackUpstreams = true
+	cfg.upstreams = [
+		UpstreamPoolConfig{
+			name: #"<script>alert("xss")</script>"#
+			policy: .WeightedRoundRobin
+			targets: [UpstreamTarget{ host: "127.0.0.1"; port: 9999; weight: 1 }]
+		},
+	]
+	let engine = match EdgeEngine.New(cfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// 1. Live HTTP response from `/_edge/dashboard` emits strict CSP nonce & zero external CDNs
+	let respDark = engine.HandleRequest(EdgeRequest.Simple("GET", "/_edge/dashboard"))
+	t.Equal(respDark.status, 200)
+	let csp = respDark.headers.GetOr("Content-Security-Policy", "")
+	t.Assert(csp.Contains("default-src 'none'"), "CSP must deny default-src")
+	t.Assert(csp.Contains("style-src 'nonce-"), "CSP must enforce style-src nonce")
+	t.Assert(!csp.Contains("unsafe-inline") && !csp.Contains("unsafe-eval"), "CSP must not allow unsafe-inline/eval")
+	t.Equal(respDark.headers.GetOr("X-Frame-Options", ""), "DENY")
+
+	// Extract nonce from CSP header and verify exact match with `<style nonce="...">` in HTML!
+	let noncePrefix = "style-src 'nonce-"
+	let nStart = match csp.IndexOf(noncePrefix) {
+		.Some(idx) => idx + noncePrefix.Len()
+		.None => {
+			t.Fail("nonce missing in CSP: " + csp)
+			return
+		}
+	}
+	let rest = csp.Slice(nStart, csp.Len())
+	let nEnd = match rest.IndexOf("'") {
+		.Some(idx) => idx
+		.None => {
+			t.Fail("unterminated nonce in CSP")
+			return
+		}
+	}
+	let nonceVal = rest.Slice(0, nEnd)
+	t.Assert(nonceVal.Len() >= 16, "CSP nonce must be >= 16 chars")
+
+	let html = String.FromBytes(respDark.body.AsSlice())
+	t.Assert(html.Contains("<style nonce=\"" + nonceVal + "\">"), "HTML style tag nonce must match CSP header")
+	t.Assert(html.Contains("<svg"), "dashboard must contain inline SVG charts & icons")
+	t.Assert(html.Contains(#"data-icon="router""#), "dashboard must embed icons package vector icons")
+	t.Assert(html.Contains("CDN Cache Distribution"), "dashboard must embed chart package inline SVG chart")
+	t.Assert(html.Contains("Upstream Pool Telemetry"), "dashboard must embed upstream chart")
+	t.Assert(html.Contains("TLS1.3+TLCP+H3"), "dashboard must display TLS1.3+TLCP+H3 capability")
+
+	// Verify ZERO external CDN references!
+	let lowerHtml = html.ToAsciiLower()
+	t.Assert(!lowerHtml.Contains("cdn."), "dashboard must have zero external CDN references")
+	t.Assert(!lowerHtml.Contains("unpkg.com"), "dashboard must not reference unpkg")
+	t.Assert(!lowerHtml.Contains("jsdelivr.net"), "dashboard must not reference jsdelivr")
+	t.Assert(!lowerHtml.Contains("fonts.googleapis"), "dashboard must not reference Google Fonts")
+	t.Assert(!lowerHtml.Contains("cdnjs"), "dashboard must not reference cdnjs")
+
+	// Verify XSS payload in upstream pool name is strictly escaped (zero raw `<script>`)!
+	t.Assert(!html.Contains("<script>alert("), "raw XSS script tag must be escaped in dashboard HTML")
+	t.Assert(html.Contains("&lt;script&gt;"), "escaped script tag must appear safely")
+
+	// 2. Light theme renders cleanly too
+	let respLight = engine.HandleRequest(EdgeRequest.Simple("GET", "/_edge/dashboard?theme=light"))
+	t.Equal(respLight.status, 200)
+	t.Assert(String.FromBytes(respLight.body.AsSlice()).Contains("<svg"))
+
+	// 3. Verify `svg.SanitizeSvg` strips malicious scripts, event handlers, foreignObject, and external hrefs!
+	let hostileSvg = #"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" onload="alert(1)"><script>evil()</script><foreignObject><b>x</b></foreignObject><a href="https://evil.test/steal"><path d="M0 0h24" onclick="hack()"/></a></svg>"#
+	let cleanSvg = SanitizeDashboardSvg(hostileSvg)
+	t.Assert(cleanSvg.Contains("<svg"))
+	t.Assert(!cleanSvg.Contains("<script"), "svg sanitizer must strip <script>")
+	t.Assert(!cleanSvg.Contains("onload"), "svg sanitizer must strip onload=")
+	t.Assert(!cleanSvg.Contains("onclick"), "svg sanitizer must strip onclick=")
+	t.Assert(!cleanSvg.Contains("foreignObject"), "svg sanitizer must strip foreignObject")
+	t.Assert(!cleanSvg.Contains("evil.test"), "svg sanitizer must strip external href")
+
+	// 4. Malicious caller-supplied CSP nonce cannot break out of attribute!
+	let injectedHtml = RenderEdgeDashboardHtmlWithNonce(
+		.Dark,
+		"\"><script>alert(1)</script>",
+		1,
+		1,
+		engine.cache.Stats(),
+		[],
+		[],
+	)
+	t.Assert(!injectedHtml.Contains("<script>alert(1)</script>"), "malicious nonce must be rejected/replaced")
+}

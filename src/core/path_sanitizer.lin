@@ -1,0 +1,112 @@
+//! Static URL path traversal sanitizer blocking `..`, percent/double-encoded escapes,
+//! backslashes `\`, and NUL bytes.
+
+import std.strings
+
+@NoGC
+fun HexNibble(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' {
+		(b - b'0') as I64
+	} else if b >= b'a' && b <= b'f' {
+		10 + (b - b'a') as I64
+	} else if b >= b'A' && b <= b'F' {
+		10 + (b - b'A') as I64
+	} else {
+		-1
+	}
+}
+
+fun PercentDecodeOnce(s: String) -> String ! EdgeError {
+	let raw = s.Bytes()
+	let n = raw.Len()
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		let b = raw[i]
+		if b == b'%' {
+			if n - i < 3 {
+				return .Err(EdgeError.New(.PathTraversalBlocked, "truncated percent-encoding in URL path"))
+			}
+			let hi = HexNibble(raw[i + 1])
+			let lo = HexNibble(raw[i + 2])
+			if hi < 0 || lo < 0 {
+				return .Err(EdgeError.New(.PathTraversalBlocked, "invalid percent-encoding in URL path"))
+			}
+			let decoded = ((hi << 4) | lo) as U8
+			if decoded == 0u8 {
+				return .Err(EdgeError.New(.PathTraversalBlocked, "encoded NUL byte in URL path"))
+			}
+			out.Push(decoded)
+			i += 3
+		} else {
+			if b == 0u8 {
+				return .Err(EdgeError.New(.PathTraversalBlocked, "NUL byte in URL path"))
+			}
+			out.Push(b)
+			i += 1
+		}
+	}
+	.Ok(String.FromBytes(out.AsSlice()))
+}
+
+/// Sanitizes a URL path for static file serving, blocking `..`, `%2e%2e`, double-encoded
+/// `%252e%252e`, backslashes `\`, NUL bytes, and root escape attempts.
+/// Returns a clean relative path without leading `/` (e.g. `"index.html"` or `"assets/app.js"`).
+pub fun SanitizeStaticPath(urlPath: String) -> String ! EdgeError {
+	if urlPath.Len() == 0 || !urlPath.StartsWith("/") {
+		return .Err(EdgeError.New(.PathTraversalBlocked, "static path must start with '/'"))
+	}
+	let d1 = try PercentDecodeOnce(urlPath)
+	// Reject any double-encoded dots/slashes/backslashes by inspecting a second decode pass too.
+	let d2 = if d1.Contains("%") {
+		try PercentDecodeOnce(d1)
+	} else {
+		d1
+	}
+	let candidates: List[String] = [urlPath, d1, d2]
+	var ci: I64 = 0
+	for ci < candidates.Len() {
+		let c = candidates[ci]
+		if c.Contains("\\") || c.Contains("\0") {
+			return .Err(EdgeError.New(.PathTraversalBlocked, "backslash or NUL forbidden in static path"))
+		}
+		let segs = c.Split("/")
+		var si: I64 = 0
+		for si < segs.Len() {
+			if segs[si] == ".." {
+				return .Err(EdgeError.New(.PathTraversalBlocked, "parent directory traversal '..' blocked"))
+			}
+			si += 1
+		}
+		ci += 1
+	}
+
+	let parts = d1.Split("/")
+	let clean: List[String] = []
+	var pi: I64 = 0
+	for pi < parts.Len() {
+		let seg = parts[pi]
+		if seg.Len() == 0 || seg == "." {
+			pi += 1
+			continue
+		}
+		if seg == ".." || seg.Contains("\\") || seg.Contains("\0") {
+			return .Err(EdgeError.New(.PathTraversalBlocked, "unsafe path segment blocked"))
+		}
+		clean.Push(seg)
+		pi += 1
+	}
+	if clean.Len() == 0 {
+		return .Ok("index.html")
+	}
+	let sb = StringBuilder.WithCapacity(d1.Len())
+	var i: I64 = 0
+	for i < clean.Len() {
+		if i > 0 {
+			sb.AppendByte(b'/')
+		}
+		sb.Append(clean[i])
+		i += 1
+	}
+	.Ok(sb.Build())
+}

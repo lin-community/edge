@@ -1,0 +1,280 @@
+//! Low-level zero-allocation HTTP/1.1 byte/ASCII scanners, header name/method/version
+//! interners, and strict decimal/hex byte parsers.
+
+import bytes
+
+@NoGC
+internal fun IsHttpTokenByte(b: U8) -> Bool {
+	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+		b == b'-' || b == b'_' || b == b'.' || b == b'!' || b == b'#' || b == b'$' || b == b'%' ||
+		b == b'&' || b == b'\'' || b == b'*' || b == b'+' || b == b'^' || b == b'`' || b == b'|' ||
+		b == b'~'
+}
+
+@NoGC
+internal fun ContainsCtlOrCrLf(s: Slice[U8]) -> Bool {
+	let n = s.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = s[i]
+		if b == 0u8 || b == b'\r' || b == b'\n' || (b < 0x20u8 && b != b'\t') || b == 0x7Fu8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+internal fun FindCrlfFrom(raw: Slice[U8], start: I64) -> I64 {
+	let n = raw.Len()
+	if start < 0 || n - start < 2 {
+		return -1
+	}
+	let rel = bytes.FindBytesSlice(raw[start..n], "\r\n".Bytes())
+	if rel < 0 { -1 } else { start + rel }
+}
+
+@NoGC
+internal fun ParseStrictDecimalBytes(s: Slice[U8]) -> ?I64 {
+	let n = s.Len()
+	if n == 0 || n > 15 {
+		return .None
+	}
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = s[i]
+		if b < b'0' || b > b'9' {
+			return .None
+		}
+		acc = acc * 10 + (b - b'0') as I64
+		i += 1
+	}
+	.Some(acc)
+}
+
+internal fun ParseStrictDecimalI64(s: String) -> ?I64 {
+	ParseStrictDecimalBytes(s.Bytes())
+}
+
+@NoGC
+internal fun ParseHexBytes(s: Slice[U8]) -> ?I64 {
+	let n = s.Len()
+	if n == 0 || n > 12 {
+		return .None
+	}
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = s[i]
+		let d: I64 = if b >= b'0' && b <= b'9' {
+			(b - b'0') as I64
+		} else if b >= b'a' && b <= b'f' {
+			10 + (b - b'a') as I64
+		} else if b >= b'A' && b <= b'F' {
+			10 + (b - b'A') as I64
+		} else {
+			return .None
+		}
+		acc = (acc << 4) | d
+		i += 1
+	}
+	.Some(acc)
+}
+
+internal fun ParseHexI64(s: String) -> ?I64 {
+	ParseHexBytes(s.Bytes())
+}
+
+@NoGC
+internal fun AsciiEqLower(s: Slice[U8], target: String) -> Bool {
+	let n = s.Len()
+	if n != target.Len() {
+		return false
+	}
+	let tb = target.Bytes()
+	var i: I64 = 0
+	for i < n {
+		var b = s[i]
+		if b >= b'A' && b <= b'Z' {
+			b = b | 0x20u8
+		}
+		if b != tb[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+internal fun MatchKnownLowerHeader(s: Slice[U8]) -> ?String {
+	match s.Len() {
+		2 => if AsciiEqLower(s, "te") {
+			.Some("te")
+		} else {
+			.None
+		}
+		3 => if AsciiEqLower(s, "via") {
+			.Some("via")
+		} else {
+			.None
+		}
+		4 => if AsciiEqLower(s, "host") {
+			.Some("host")
+		} else if AsciiEqLower(s, "etag") {
+			.Some("etag")
+		} else if AsciiEqLower(s, "date") {
+			.Some("date")
+		} else {
+			.None
+		}
+		5 => if AsciiEqLower(s, "range") {
+			.Some("range")
+		} else {
+			.None
+		}
+		6 => if AsciiEqLower(s, "accept") {
+			.Some("accept")
+		} else if AsciiEqLower(s, "server") {
+			.Some("server")
+		} else if AsciiEqLower(s, "cookie") {
+			.Some("cookie")
+		} else {
+			.None
+		}
+		7 => if AsciiEqLower(s, "upgrade") {
+			.Some("upgrade")
+		} else if AsciiEqLower(s, "trailer") {
+			.Some("trailer")
+		} else {
+			.None
+		}
+		8 => if AsciiEqLower(s, "location") {
+			.Some("location")
+		} else {
+			.None
+		}
+		9 => if AsciiEqLower(s, "forwarded") {
+			.Some("forwarded")
+		} else {
+			.None
+		}
+		10 => if AsciiEqLower(s, "connection") {
+			.Some("connection")
+		} else if AsciiEqLower(s, "user-agent") {
+			.Some("user-agent")
+		} else if AsciiEqLower(s, "keep-alive") {
+			.Some("keep-alive")
+		} else {
+			.None
+		}
+		11 => if AsciiEqLower(s, "traceparent") {
+			.Some("traceparent")
+		} else {
+			.None
+		}
+		12 => if AsciiEqLower(s, "content-type") {
+			.Some("content-type")
+		} else {
+			.None
+		}
+		13 => if AsciiEqLower(s, "cache-control") {
+			.Some("cache-control")
+		} else if AsciiEqLower(s, "if-none-match") {
+			.Some("if-none-match")
+		} else if AsciiEqLower(s, "accept-ranges") {
+			.Some("accept-ranges")
+		} else if AsciiEqLower(s, "authorization") {
+			.Some("authorization")
+		} else {
+			.None
+		}
+		14 => if AsciiEqLower(s, "content-length") {
+			.Some("content-length")
+		} else {
+			.None
+		}
+		15 => if AsciiEqLower(s, "accept-encoding") {
+			.Some("accept-encoding")
+		} else if AsciiEqLower(s, "x-forwarded-for") {
+			.Some("x-forwarded-for")
+		} else {
+			.None
+		}
+		17 => if AsciiEqLower(s, "transfer-encoding") {
+			.Some("transfer-encoding")
+		} else if AsciiEqLower(s, "x-forwarded-proto") {
+			.Some("x-forwarded-proto")
+		} else {
+			.None
+		}
+		22 => if AsciiEqLower(s, "x-content-type-options") {
+			.Some("x-content-type-options")
+		} else {
+			.None
+		}
+		_ => .None
+	}
+}
+
+internal fun MatchKnownMethod(s: Slice[U8]) -> ?String {
+	match s.Len() {
+		3 => if s[0] == b'G' && s[1] == b'E' && s[2] == b'T' {
+			.Some("GET")
+		} else if s[0] == b'P' && s[1] == b'U' && s[2] == b'T' {
+			.Some("PUT")
+		} else {
+			.None
+		}
+		4 => if s[0] == b'P' && s[1] == b'O' && s[2] == b'S' && s[3] == b'T' {
+			.Some("POST")
+		} else if s[0] == b'H' && s[1] == b'E' && s[2] == b'A' && s[3] == b'D' {
+			.Some("HEAD")
+		} else {
+			.None
+		}
+		5 => if s[0] == b'P' && s[1] == b'A' && s[2] == b'T' && s[3] == b'C' && s[4] == b'H' {
+			.Some("PATCH")
+		} else {
+			.None
+		}
+		6 => if s[0] == b'D' && s[1] == b'E' && s[2] == b'L' && s[3] == b'E' && s[4] == b'T' && s[5] == b'E' {
+			.Some("DELETE")
+		} else {
+			.None
+		}
+		7 => if s[0] == b'O' && s[1] == b'P' && s[2] == b'T' && s[3] == b'I' && s[4] == b'O' &&
+				s[5] == b'N' && s[6] == b'S' {
+			.Some("OPTIONS")
+		} else {
+			.None
+		}
+		_ => .None
+	}
+}
+
+internal fun MatchKnownVersion(s: Slice[U8]) -> ?String {
+	if s.Len() == 8 && s[0] == b'H' && s[1] == b'T' && s[2] == b'T' && s[3] == b'P' &&
+			s[4] == b'/' && s[5] == b'1' && s[6] == b'.' {
+		if s[7] == b'1' {
+			return .Some("HTTP/1.1")
+		}
+		if s[7] == b'0' {
+			return .Some("HTTP/1.0")
+		}
+	}
+	.None
+}
+
+internal fun MatchKnownConnValue(s: Slice[U8]) -> ?String {
+	let n = s.Len()
+	if n == 10 && s[0] == b'k' && s[1] == b'e' && s[2] == b'e' && s[3] == b'p' &&
+			s[4] == b'-' && s[5] == b'a' && s[6] == b'l' && s[7] == b'i' && s[8] == b'v' &&
+			s[9] == b'e' {
+		return .Some("keep-alive")
+	}
+	if n == 5 && s[0] == b'c' && s[1] == b'l' && s[2] == b'o' && s[3] == b's' && s[4] == b'e' {
+		return .Some("close")
+	}
+	.None
+}

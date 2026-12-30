@@ -324,6 +324,12 @@ def ConfigStore {
 		(*self.slots)[idx]
 	}
 
+	/// Lock-free O(1) read of `h3AltSvc` without copying the full `EdgeConfig` struct.
+	internal fun CurrentAltSvc(self) -> String {
+		let idx = (*self.slotIdx).Load()
+		(*self.slots)[idx].h3AltSvc
+	}
+
 	/// Lock-free O(1) read of the current configuration epoch.
 	pub fun Epoch(self) -> I64 {
 		(*self.epoch).Load()

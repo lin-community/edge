@@ -1,0 +1,396 @@
+//! Thread-safe L7 `UpstreamPool` managing target snapshots, graceful draining,
+//! keep-alive connection channels, and circuit-breaker health outcomes.
+
+import resilience
+import std.net
+import std.strings
+import edge.core as edge_core
+
+const UPSTREAM_IDLE_POOL_CAP: I64 = 64
+
+struct UpstreamPoolState {
+	name: String
+	policy: edge_core.BalancePolicy
+	nodes: List[UpstreamNode]
+	drainingNodes: List[UpstreamNode]
+	rrCursor: ^I64
+	allowLoopback: Bool
+	failureThreshold: I64
+	openDurationMs: I64
+	upstreamTimeoutMs: I64
+	trustedProxies: List[String]
+	snapshotEpoch: I64
+	idlePools: Map[String, Channel[net.TcpStream]]
+}
+
+/// Thread-safe L7 upstream load-balancing pool with per-node `resilience.CircuitBreaker`
+/// and zero-downtime atomic snapshot replacement with graceful draining.
+pub struct UpstreamPool {
+	state: ^UpstreamPoolState
+	lock: edge_core.EdgeLock
+}
+
+def UpstreamPool {
+	pub fun New(
+		cfg: edge_core.UpstreamPoolConfig,
+		allowLoopback: Bool,
+		failureThreshold: I64,
+		openDurationMs: I64,
+	) -> UpstreamPool ! edge_core.EdgeError {
+		let effThreshold = if failureThreshold < 1 {
+			5
+		} else {
+			failureThreshold
+		}
+		let effOpenMs = if openDurationMs < 100 {
+			15000
+		} else {
+			openDurationMs
+		}
+		let nodes = List[UpstreamNode].WithCapacity(cfg.targets.Len())
+		var i: I64 = 0
+		for i < cfg.targets.Len() {
+			let t = cfg.targets[i]
+			try edge_core.ValidateUpstreamHost(t.host, allowLoopback)
+			let health = try NodeHealthTracker.New(effThreshold, effOpenMs)
+			nodes.Push(UpstreamNode{
+				host: t.host
+				port: t.port
+				addr: t.host + ":" + t.port.ToString()
+				weight: if t.weight < 1 { 1 } else { t.weight }
+				currentWeight: 0
+				activeConns: 0
+				health: health
+			})
+			i += 1
+		}
+		.Ok(UpstreamPool{
+			state: box UpstreamPoolState{
+				name: cfg.name
+				policy: cfg.policy
+				nodes: nodes
+				drainingNodes: []
+				rrCursor: box 0
+				allowLoopback: allowLoopback
+				failureThreshold: effThreshold
+				openDurationMs: effOpenMs
+				upstreamTimeoutMs: 5000
+				trustedProxies: []
+				snapshotEpoch: 1
+				idlePools: [:]
+			}
+			lock: edge_core.EdgeLock.New()
+		})
+	}
+
+	/// Atomically validates and replaces active targets, preserving breaker state for unchanged
+	/// `(host, port)` nodes and gracefully draining removed nodes that still have active connections.
+	pub fun ReplaceTargets(self, newTargets: List[edge_core.UpstreamTarget]) -> I64 ! edge_core.EdgeError {
+		if newTargets.Len() == 0 {
+			return .Err(edge_core.EdgeError.New(.ConfigError, "upstream target snapshot must not be empty"))
+		}
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+
+		// Validate all incoming targets before mutating active pool (fail-closed).
+		var vi: I64 = 0
+		for vi < newTargets.Len() {
+			let t = newTargets[vi]
+			try edge_core.ValidateUpstreamHost(t.host, (*st).allowLoopback)
+			if t.port < 1 || t.port > 65535 {
+				return .Err(edge_core.EdgeError.New(.ConfigError, "upstream port out of range"))
+			}
+			if t.weight < 1 || t.weight > 1000 {
+				return .Err(edge_core.EdgeError.New(.ConfigError, "upstream weight out of range"))
+			}
+			vi += 1
+		}
+
+		let nextNodes = List[UpstreamNode].WithCapacity(newTargets.Len())
+		let keptAddrs: Map[String, Bool] = [:]
+		var ni: I64 = 0
+		for ni < newTargets.Len() {
+			let t = newTargets[ni]
+			let key = t.host + ":" + t.port.ToString()
+			keptAddrs.Set(key, true)
+			var reused = false
+			var oi: I64 = 0
+			for oi < (*st).nodes.Len() {
+				let old = (*st).nodes[oi]
+				if old.host == t.host && old.port == t.port {
+					nextNodes.Push(UpstreamNode{
+						host: old.host
+						port: old.port
+						addr: old.addr
+						weight: t.weight
+						currentWeight: 0
+						activeConns: old.activeConns
+						health: old.health
+					})
+					reused = true
+					break
+				}
+				oi += 1
+			}
+			if !reused {
+				let health = try NodeHealthTracker.New((*st).failureThreshold, (*st).openDurationMs)
+				nextNodes.Push(UpstreamNode{
+					host: t.host
+					port: t.port
+					addr: key
+					weight: t.weight
+					currentWeight: 0
+					activeConns: 0
+					health: health
+				})
+			}
+			ni += 1
+		}
+
+		// Move removed nodes that still have in-flight requests into drainingNodes and close stale idle sockets.
+		var ri: I64 = 0
+		for ri < (*st).nodes.Len() {
+			let old = (*st).nodes[ri]
+			if !keptAddrs.Has(old.addr) {
+				if old.activeConns > 0 {
+					(*st).drainingNodes.Push(old)
+				}
+				if let .Some(ch) = (*st).idlePools.Get(old.addr) {
+					for {
+						match ch.TryRecv() {
+							.Ok(s0) => {
+								var s = s0
+								s.Close()
+							}
+							_ => break
+						}
+					}
+					_ = (*st).idlePools.Delete(old.addr)
+				}
+			}
+			ri += 1
+		}
+
+		(*st).nodes = nextNodes
+		(*st).snapshotEpoch += 1
+		.Ok((*st).snapshotEpoch)
+	}
+
+	pub fun SnapshotEpoch(self) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).snapshotEpoch
+	}
+
+	pub fun DrainingCount(self) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).drainingNodes.Len()
+	}
+
+	pub fun AllowLoopback(self) -> Bool {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).allowLoopback
+	}
+
+	/// Configures the per-attempt upstream read/write timeout in milliseconds.
+	pub fun SetUpstreamTimeoutMs(self, timeoutMs: I64) {
+		if timeoutMs < 50 || timeoutMs > 300_000 {
+			return
+		}
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).upstreamTimeoutMs = timeoutMs
+	}
+
+	/// Returns the active upstream read/write timeout in milliseconds.
+	pub fun UpstreamTimeoutMs(self) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).upstreamTimeoutMs
+	}
+
+	/// Configures the list of trusted proxy peer IPs allowed to extend `X-Forwarded-For`/`Forwarded`.
+	pub fun SetTrustedProxies(self, proxies: List[String]) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let copy = List[String].WithCapacity(proxies.Len())
+		var i: I64 = 0
+		for i < proxies.Len() {
+			copy.Push(proxies[i].Trim())
+			i += 1
+		}
+		(*self.state).trustedProxies = copy
+	}
+
+	/// Returns a snapshot copy of the configured trusted proxy peer IPs.
+	pub fun TrustedProxies(self) -> List[String] {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let src = (*self.state).trustedProxies
+		let out = List[String].WithCapacity(src.Len())
+		var i: I64 = 0
+		for i < src.Len() {
+			out.Push(src[i])
+			i += 1
+		}
+		out
+	}
+
+	/// Picks the next healthy active node and returns `(host, "host:port")` (safe across hot-swaps).
+	pub fun PickNodeTarget(self) -> ?struct(String, String) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		let nowMs = resilience.MonotonicNowMs()
+		let bestIdx = SelectHealthyNodeIndex((*st).nodes, PolicyToStrategy((*st).policy), (*st).rrCursor, nowMs)
+		if bestIdx < 0 {
+			return .None
+		}
+		(*st).nodes[bestIdx].activeConns += 1
+		(*st).nodes[bestIdx].health.totalReqs += 1
+		let nd = (*st).nodes[bestIdx]
+		.Some(.(nd.host, nd.addr))
+	}
+
+	/// Single-lock fast path returning `(host, addr, allowLoopback, timeoutMs, trustedProxies, idlePool)`
+	/// in one critical section (eliminating 4 mutex locks + list copy per proxied request).
+	fun PickNodeContext(self) -> ?struct(String, String, Bool, I64, List[String], Channel[net.TcpStream]) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		let nowMs = resilience.MonotonicNowMs()
+		let bestIdx = SelectHealthyNodeIndex((*st).nodes, PolicyToStrategy((*st).policy), (*st).rrCursor, nowMs)
+		if bestIdx < 0 {
+			return .None
+		}
+		(*st).nodes[bestIdx].activeConns += 1
+		(*st).nodes[bestIdx].health.totalReqs += 1
+		let nd = (*st).nodes[bestIdx]
+		let idleCh = match (*st).idlePools.Get(nd.addr) {
+			.Some(ch) => ch
+			.None => {
+				let ch = Channel[net.TcpStream].New(UPSTREAM_IDLE_POOL_CAP)
+				(*st).idlePools.Set(nd.addr, ch)
+				ch
+			}
+		}
+		.Some(.(nd.host, nd.addr, (*st).allowLoopback, (*st).upstreamTimeoutMs, (*st).trustedProxies, idleCh))
+	}
+
+	/// Releases an active connection slot for `addrStr` across active or draining nodes and
+	/// removes drained nodes once their in-flight connection count reaches zero.
+	pub fun FinishNodeTarget(self, addrStr: String, ok: Bool) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		let nowMs = resilience.MonotonicNowMs()
+		var i: I64 = 0
+		for i < (*st).nodes.Len() {
+			if (*st).nodes[i].addr == addrStr {
+				if (*st).nodes[i].activeConns > 0 {
+					(*st).nodes[i].activeConns -= 1
+				}
+				if ok {
+					(*st).nodes[i].health.breaker.RecordSuccessAt(nowMs)
+				} else {
+					(*st).nodes[i].health.totalErrors += 1
+					(*st).nodes[i].health.breaker.RecordFailureAt(nowMs)
+				}
+				return
+			}
+			i += 1
+		}
+		// Check draining nodes and prune completed drains.
+		let remaining: List[UpstreamNode] = []
+		var di: I64 = 0
+		var updated = false
+		for di < (*st).drainingNodes.Len() {
+			var dn = (*st).drainingNodes[di]
+			if !updated && dn.addr == addrStr {
+				if dn.activeConns > 0 {
+					dn.activeConns -= 1
+				}
+				updated = true
+			}
+			if dn.activeConns > 0 {
+				remaining.Push(dn)
+			}
+			di += 1
+		}
+		(*st).drainingNodes = remaining
+	}
+
+	/// Selects the next healthy node index using smooth Weighted Round-Robin or Least-Conn,
+	/// skipping targets whose circuit breaker is currently `Open`.
+	pub fun PickNode(self) -> ?I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		let nowMs = resilience.MonotonicNowMs()
+		let bestIdx = SelectHealthyNodeIndex((*st).nodes, PolicyToStrategy((*st).policy), (*st).rrCursor, nowMs)
+		if bestIdx < 0 {
+			return .None
+		}
+		(*st).nodes[bestIdx].activeConns += 1
+		(*st).nodes[bestIdx].health.totalReqs += 1
+		.Some(bestIdx)
+	}
+
+	/// Releases an active connection slot and feeds outcome to the node's `CircuitBreaker`.
+	pub fun FinishNode(self, idx: I64, ok: Bool) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		if idx < 0 || idx >= (*st).nodes.Len() {
+			return
+		}
+		if (*st).nodes[idx].activeConns > 0 {
+			(*st).nodes[idx].activeConns -= 1
+		}
+		let nowMs = resilience.MonotonicNowMs()
+		if ok {
+			(*st).nodes[idx].health.breaker.RecordSuccessAt(nowMs)
+		} else {
+			(*st).nodes[idx].health.totalErrors += 1
+			(*st).nodes[idx].health.breaker.RecordFailureAt(nowMs)
+		}
+	}
+
+	pub fun NodeAddr(self, idx: I64) -> String {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).nodes[idx].addr
+	}
+
+	pub fun NodeHost(self, idx: I64) -> String {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).nodes[idx].host
+	}
+
+	pub fun Stats(self) -> List[UpstreamNodeStats] {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		let out = List[UpstreamNodeStats].WithCapacity((*st).nodes.Len())
+		let nowMs = resilience.MonotonicNowMs()
+		var i: I64 = 0
+		for i < (*st).nodes.Len() {
+			let nd = (*st).nodes[i]
+			out.Push(UpstreamNodeStats{
+				pool: (*st).name
+				addr: nd.addr
+				weight: nd.weight
+				activeConns: nd.activeConns
+				breakerState: nd.health.StateNameAt(nowMs)
+				totalReqs: nd.health.totalReqs
+				totalErrors: nd.health.totalErrors
+			})
+			i += 1
+		}
+		out
+	}
+}

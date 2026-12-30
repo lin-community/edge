@@ -14,6 +14,28 @@ pub struct RouteTable {
 	/// so longest-prefix matching avoids scanning unrelated route subtrees (`0 B/op`, `0 allocs/op`).
 	prefixBuckets: List[List[edge_core.RouteRule]] = []
 	rootPrefix: ?edge_core.RouteRule = .None
+	exactMinLen: I64 = 0
+	exactMaxLen: I64 = -1
+}
+
+@NoGC
+fun HasPrefixFrom2(path: Slice[U8], pat: Slice[U8]) -> Bool {
+	let pn = pat.Len()
+	if path.Len() < pn {
+		return false
+	}
+	// Tail-byte prefilter rejects colliding prefixes like "/api/v1/users" vs "/api/v1/orders" in 1 load.
+	if pn > 2 && path[pn - 1] != pat[pn - 1] {
+		return false
+	}
+	var i: I64 = 2
+	for i < pn {
+		if path[i] != pat[i] {
+			return false
+		}
+		i += 1
+	}
+	true
 }
 
 fun SortPrefixesDescending(list: List[edge_core.RouteRule]) {
@@ -36,6 +58,8 @@ def RouteTable {
 		let prefixes: List[edge_core.RouteRule] = []
 		let wildcards: List[edge_core.RouteRule] = []
 		var rootPrefix: ?edge_core.RouteRule = .None
+		var exactMinLen: I64 = 0x7FFFFFFFFFFFFFFF
+		var exactMaxLen: I64 = -1
 		let buckets: List[List[edge_core.RouteRule]] = List[List[edge_core.RouteRule]].WithCapacity(128)
 		var bi: I64 = 0
 		for bi < 128 {
@@ -46,7 +70,16 @@ def RouteTable {
 		for i < rules.Len() {
 			let r = rules[i]
 			match r.matchKind {
-				.Exact => exact.Set(r.pattern, r)
+				.Exact => {
+					exact.Set(r.pattern, r)
+					let rl = r.pattern.Len()
+					if rl < exactMinLen {
+						exactMinLen = rl
+					}
+					if rl > exactMaxLen {
+						exactMaxLen = rl
+					}
+				}
 				.Prefix => {
 					prefixes.Push(r)
 					if r.pattern == "/" {
@@ -62,6 +95,9 @@ def RouteTable {
 			}
 			i += 1
 		}
+		if exactMaxLen < 0 {
+			exactMinLen = 0
+		}
 		SortPrefixesDescending(prefixes)
 		bi = 0
 		for bi < 128 {
@@ -76,24 +112,29 @@ def RouteTable {
 			wildcards: wildcards
 			prefixBuckets: buckets
 			rootPrefix: rootPrefix
+			exactMinLen: exactMinLen
+			exactMaxLen: exactMaxLen
 		}
 	}
 
 	/// Matches `path` in priority order: Exact -> Longest Prefix (ByteTree bucketed) -> Wildcard.
 	pub fun Match(self, path: String) -> ?edge_core.RouteRule {
-		if let .Some(hit) = self.exact.Get(path) {
-			return .Some(hit)
-		}
 		let plen = path.Len()
+		if plen >= self.exactMinLen && plen <= self.exactMaxLen {
+			if let .Some(hit) = self.exact.Get(path) {
+				return .Some(hit)
+			}
+		}
 		if self.prefixBuckets.Len() == 128 && plen >= 2 && path.ByteAt(0) == b'/' {
 			let b1 = path.ByteAt(1) as I64
 			if b1 < 128 {
+				let pathBytes = path.Bytes()
 				let bucket = self.prefixBuckets[b1]
 				let bn = bucket.Len()
 				var i: I64 = 0
 				for i < bn {
 					let r = bucket[i]
-					if path.StartsWith(r.pattern) {
+					if HasPrefixFrom2(pathBytes, r.pattern.Bytes()) {
 						return .Some(r)
 					}
 					i += 1

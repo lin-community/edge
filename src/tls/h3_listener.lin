@@ -36,21 +36,27 @@ pub fun H3RequestToEdgeRequest(req: quic.H3Request, clientIp: String) -> edge_co
 	var i: I64 = 0
 	for i < req.headers.Len() {
 		let h = req.headers[i]
-		let lk = h.name.ToAsciiLower()
+		let nameBytes = h.name.Bytes()
+		let lk = match edge_core.MatchKnownLowerHeader(nameBytes) {
+			.Some(k) => k
+			.None => h.name.ToAsciiLower()
+		}
 		if lk.Len() > 0 && !lk.StartsWith(":") && lk != "x-tls-client-cn" &&
-				!edge_core.ContainsCtlOrCrLf(h.name.Bytes()) &&
+				!edge_core.ContainsCtlOrCrLf(nameBytes) &&
 				!edge_core.ContainsCtlOrCrLf(h.value.Bytes()) {
-			if headers.Has(lk) {
-				headers.Set(lk, headers.GetOr(lk, "") + ", " + h.value)
-			} else {
-				headers.Set(lk, h.value)
+			match headers.Get(lk) {
+				.Some(prev) => headers.Set(lk, prev + ", " + h.value)
+				.None => headers.Set(lk, h.value)
 			}
 		}
 		i += 1
 	}
-	let bodyCopy = List[U8].WithCapacity(req.body.Len())
-	if req.body.Len() > 0 {
-		bodyCopy.AppendSlice(req.body.AsSlice())
+	let bodyCopy: List[U8] = if req.body.Len() > 0 {
+		let b = List[U8].WithCapacity(req.body.Len())
+		b.AppendSlice(req.body.AsSlice())
+		b
+	} else {
+		[]
 	}
 	let method = if req.method.Len() > 0 {
 		req.method
@@ -77,24 +83,29 @@ pub fun H3RequestToEdgeRequest(req: quic.H3Request, clientIp: String) -> edge_co
 /// Translates an `EdgeResponse` back into an RFC 9114 `quic.H3Response` on `streamId`,
 /// lowercasing header names for QPACK compliance and stripping forbidden HTTP/1.1 hop-by-hop headers.
 pub fun EdgeResponseToH3Response(streamId: U64, resp: edge_core.EdgeResponse) -> quic.H3Response {
-	let h3Headers: List[quic.QpackHeader] = []
+	let h3Headers = List[quic.QpackHeader].WithCapacity(resp.headers.Len())
 	for k in resp.headers.Keys() {
-		let lk = k.ToAsciiLower()
+		let kb = k.Bytes()
+		let lk = match edge_core.MatchKnownLowerHeader(kb) {
+			.Some(known) => known
+			.None => k.ToAsciiLower()
+		}
 		let v = resp.headers.GetOr(k, "")
-		if lk.Len() > 0 && !lk.StartsWith(":") && !IsForbiddenH3Header(lk) &&
-				!edge_core.ContainsCtlOrCrLf(k.Bytes()) && !edge_core.ContainsCtlOrCrLf(v.Bytes()) {
+		if lk.Len() > 0 && lk.ByteAt(0) != b':' && !IsForbiddenH3Header(lk) &&
+				!edge_core.ContainsCtlOrCrLf(kb) && !edge_core.ContainsCtlOrCrLf(v.Bytes()) {
 			h3Headers.Push(quic.QpackHeader{ name: lk; value: v })
 		}
 	}
-	let bodyCopy = List[U8].WithCapacity(resp.body.Len())
-	if resp.body.Len() > 0 && resp.status != 204 && resp.status != 304 {
-		bodyCopy.AppendSlice(resp.body.AsSlice())
+	let bodyOut: List[U8] = if resp.body.Len() > 0 && resp.status != 204 && resp.status != 304 {
+		resp.body
+	} else {
+		[]
 	}
 	quic.H3Response{
 		streamId: streamId
 		status: resp.status
 		headers: h3Headers
-		body: bodyCopy
+		body: bodyOut
 	}
 }
 

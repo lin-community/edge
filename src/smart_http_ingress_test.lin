@@ -1,0 +1,416 @@
+//! End-to-end tests for `smart-http` L7 ingress: anti-smuggling, keep-alive pooling,
+//! bounded streaming bodies, and `SwitchableProtocol` / WebSocket upgrade passthrough.
+
+@file:When(BuildTarget.IS_TEST)
+
+import bytes
+import smart_http
+import smart_socket
+import std.net
+import std.strings
+import std.testing
+import std.time
+
+fun V03WriteAllTcp(var stream: net.TcpStream, data: Slice[U8]) -> Bool {
+	var pos: I64 = 0
+	let n = data.Len()
+	for pos < n {
+		match stream.Write(data[pos..n]) {
+			.Ok(w) => {
+				if w <= 0 {
+					return false
+				}
+				pos += w
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun V03ReadUntilContains(var stream: net.TcpStream, needle: String, maxBytes: I64) -> String {
+	stream.SetReadTimeout(time.Duration.FromMillis(4000))
+	let buf = List[U8].WithCapacity(1024)
+	for buf.Len() < maxBytes {
+		match stream.Read(buf, 4096) {
+			.Ok(n) => {
+				if n == 0 {
+					break
+				}
+				let s = String.FromBytes(buf.AsSlice())
+				if s.Contains(needle) {
+					return s
+				}
+			}
+			.Err(_) => break
+		}
+	}
+	String.FromBytes(buf.AsSlice())
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+pub fun TestV03SmartHttpIngressSmugglingPoolAndKeepAlive(t: ^testing.Test) {
+	// 1. Start loopback HTTP origin server for Singleflight + LB cache verification
+	var upLn = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer upLn.Close()
+	let upPort = upLn.Port() as I64
+	let upTask = spawn {
+		var c = match upLn.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		defer c.Close()
+		c.SetReadTimeout(time.Duration.FromMillis(4000))
+		let buf = List[U8].WithCapacity(1024)
+		for !String.FromBytes(buf.AsSlice()).Contains("\r\n\r\n") {
+			match c.Read(buf, 1024) {
+				.Ok(n) => if n == 0 {
+					break
+				}
+				.Err(_) => break
+			}
+		}
+		let body = #"{"backend":"smart-edge","ok":true}"#
+		let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: public, max-age=60\r\nContent-Length: " +
+			body.Len().ToString() + "\r\nConnection: close\r\n\r\n" + body
+		V03WriteAllTcp(var c, resp.Bytes())
+	}
+
+	var cfg = EdgeConfig.Default()
+	cfg.allowLoopbackUpstreams = true
+	cfg.maxKeepAliveRequests = 0
+	cfg.h3AltSvc = BuildAltSvcHeader(443, 86400)
+	t.Equal(cfg.h3AltSvc, #"h3=":443"; ma=86400"#)
+	cfg.upstreams = [
+		UpstreamPoolConfig{
+			name: "api"
+			policy: .WeightedRoundRobin
+			targets: [UpstreamTarget{ host: "127.0.0.1"; port: upPort; weight: 1 }]
+		},
+	]
+	cfg.routes = [
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/api/"
+			target: .Upstream("api")
+			cacheTtlSec: 60
+		},
+	]
+	let httpCfg = BuildEdgeHttpServerConfig(cfg)
+	t.Equal(httpCfg.maxKeepAliveRequests, 0, "default maxKeepAliveRequests must be 0 (unlimited)")
+
+	let engine = match EdgeEngine.New(cfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = engine.fns.Deploy("echoauth", WasmSandboxBudget.Default(), (ctx: FnContext) => {
+		try ctx.ConsumeFuel(5)
+		let hasAuth = ctx.request.Header("authorization").Len() > 0
+		let hasCookie = ctx.request.Header("cookie").Len() > 0
+		.Ok(EdgeResponse.Text(
+			200,
+			"auth=" + (if hasAuth { "yes" } else { "no" }) + ",cookie=" + (if hasCookie { "yes" } else { "no" }),
+		))
+	})
+
+	let srv = match SmartEdgeServer.Bind(engine, "127.0.0.1:0") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let port = srv.Port()
+	srv.StartBackground()
+	defer srv.Shutdown()
+
+	// 2. Keep-Alive + Alt-Svc + zero-leak RequestCtxPool isolation across requests on same connection
+	var cli = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer cli.Close()
+
+	let req1 = "GET /fn/echoauth HTTP/1.1\r\nHost: edge.local\r\nAuthorization: Bearer tenant-A-secret-token\r\nCookie: sid=secret-cookie-A\r\n\r\n"
+	t.Assert(V03WriteAllTcp(var cli, req1.Bytes()))
+	let r1 = V03ReadUntilContains(var cli, "auth=yes,cookie=yes", 4096)
+	t.Assert(r1.Contains("HTTP/1.1 200 OK"))
+	t.Assert(r1.Contains(#"Alt-Svc: h3=":443"; ma=86400"#))
+
+	// Second request on same keep-alive connection has NO auth/cookie -> must NOT see leaked headers!
+	let req2 = "GET /fn/echoauth HTTP/1.1\r\nHost: edge.local\r\n\r\n"
+	t.Assert(V03WriteAllTcp(var cli, req2.Bytes()))
+	let r2 = V03ReadUntilContains(var cli, "auth=no,cookie=no", 4096)
+	t.Assert(r2.Contains("HTTP/1.1 200 OK"))
+
+	// Upstream reverse proxy + 2-tier CDN cache MISS then HIT over smart-http keep-alive
+	let req3 = "GET /api/items HTTP/1.1\r\nHost: edge.local\r\n\r\n"
+	t.Assert(V03WriteAllTcp(var cli, req3.Bytes()))
+	let r3 = V03ReadUntilContains(var cli, #"{"backend":"smart-edge","ok":true}"#, 4096)
+	t.Assert(r3.Contains("X-Cache: MISS"))
+	t.Assert(upTask.Join())
+
+	let req4 = "GET /api/items HTTP/1.1\r\nHost: edge.local\r\nConnection: close\r\n\r\n"
+	t.Assert(V03WriteAllTcp(var cli, req4.Bytes()))
+	let r4 = V03ReadUntilContains(var cli, #"{"backend":"smart-edge","ok":true}"#, 4096)
+	t.Assert(r4.Contains("X-Cache: HIT"))
+
+	// Verify RequestCtxPool reused & explicitly zeroized sensitive bytes!
+	let pstats = srv.PoolStats()
+	t.Assert(pstats.reused >= 1, "expected RequestCtxPool reuse >= 1")
+	t.Assert(pstats.totalZeroizedBytes > 0, "expected sensitive Authorization/Cookie bytes explicitly zeroized")
+
+	// 3. RFC 9112 smuggling rejection (CL.TE & CL.CL) through smart-http ingress
+	let smugglePayloads: List[String] = [
+		"POST /healthz HTTP/1.1\r\nHost: edge.local\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+		"POST /healthz HTTP/1.1\r\nHost: edge.local\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello",
+	]
+	var si: I64 = 0
+	for si < smugglePayloads.Len() {
+		var badCli = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+			.Ok(s) => s
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Assert(V03WriteAllTcp(var badCli, smugglePayloads[si].Bytes()))
+		let badResp = V03ReadUntilContains(var badCli, "\r\n\r\n", 2048)
+		t.Assert(badResp.Contains("HTTP/1.1 400"), "smuggling payload must be rejected with 400: " + badResp)
+		badCli.Close()
+		si += 1
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+pub fun TestV03SmartHttpStreamingBoundsAndSwitchableProtocolUpgrade(t: ^testing.Test) {
+	// 1. Streaming-bounded smart-http server: maxBufferedBytes=2048, maxBodyBytes=512 KiB
+	var sCfg = EdgeConfig.Default()
+	sCfg.maxBodyBytes = 524_288 // 512 KiB
+	let sEng = match EdgeEngine.New(sCfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = sEng.fns.Deploy("ingest", WasmSandboxBudget.Default(), (ctx: FnContext) => {
+		try ctx.ConsumeFuel(5)
+		.Ok(EdgeResponse.Text(200, "streamed=" + ctx.request.Header("x-edge-stream-bytes")))
+	})
+	let streamSrv = match SmartEdgeServer.BindStreaming(sEng, "127.0.0.1:0", 2048) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	streamSrv.StartBackground()
+	defer streamSrv.Shutdown()
+
+	// Stream 256 KiB upload -> succeeds in O(chunk) memory even though maxBufferedBytes == 2048!
+	var uCli = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), streamSrv.Port())) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let uploadSize: I64 = 262_144
+	let hdr = "POST /fn/ingest HTTP/1.1\r\nHost: stream.local\r\nContent-Length: " +
+		uploadSize.ToString() + "\r\nConnection: close\r\n\r\n"
+	t.Assert(V03WriteAllTcp(var uCli, hdr.Bytes()))
+	let blk = List[U8].WithCapacity(8192)
+	var bi: I64 = 0
+	for bi < 8192 {
+		blk.Push(b'Z')
+		bi += 1
+	}
+	var sent: I64 = 0
+	for sent < uploadSize {
+		t.Assert(V03WriteAllTcp(var uCli, blk.AsSlice()))
+		sent += 8192
+	}
+	let uResp = V03ReadUntilContains(var uCli, "streamed=262144", 4096)
+	t.Assert(uResp.Contains("HTTP/1.1 200 OK"))
+	t.Assert(uResp.Contains("X-Edge-Stream: true"))
+	uCli.Close()
+
+	// Oversize upload (> 512 KiB) rejected immediately with 413!
+	var oCli = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), streamSrv.Port())) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let overHdr = "POST /fn/ingest HTTP/1.1\r\nHost: stream.local\r\nContent-Length: 600000\r\nConnection: close\r\n\r\n"
+	t.Assert(V03WriteAllTcp(var oCli, overHdr.Bytes()))
+	let overResp = V03ReadUntilContains(var oCli, "\r\n\r\n", 2048)
+	t.Assert(overResp.Contains("HTTP/1.1 413"))
+	oCli.Close()
+
+	// 2. SwitchableProtocol WebSocket/binary hot upgrade with sticky frame in ONE TCP packet!
+	let frameCh = Channel[String].New(1)
+	let binProto = smart_socket.LengthFieldProtocol(4, false, 4096)
+	let upgEng = match EdgeEngine.New(EdgeConfig.Default()) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let upgSrv = match SmartEdgeServer.BindWithUpgradedProtocol(upgEng, "127.0.0.1:0", binProto, (_sess, frame) => {
+		_ = frameCh.TrySend(String.FromBytes(frame.AsSlice()))
+	}) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	upgSrv.StartBackground()
+	defer upgSrv.Shutdown()
+
+	var wsCli = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), upgSrv.Port())) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer wsCli.Close()
+	var sticky = List[U8].WithCapacity(256)
+	bytes.AppendString(
+		sticky,
+		"GET /ws/live HTTP/1.1\r\nHost: edge.local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+	)
+	let binPayload = List[U8].New()
+	bytes.AppendString(binPayload, "LIN-EDGE-SWITCHABLE-OK")
+	let binEnc = binProto.encode
+	t.Assert(binEnc(binPayload, var sticky).IsOk())
+	t.Assert(V03WriteAllTcp(var wsCli, sticky.AsSlice()))
+
+	let resp101 = V03ReadUntilContains(var wsCli, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", 4096)
+	t.Assert(resp101.Contains("HTTP/1.1 101 Switching Protocols"))
+	match frameCh.RecvTimeoutMs(3000) {
+		.Ok(got) => t.Equal(got, "LIN-EDGE-SWITCHABLE-OK")
+		_ => t.Fail("SwitchableProtocol hot upgrade lost sticky frame")
+	}
+
+	// 3. Upstream WebSocket reverse proxy passthrough via SmartEdgeServer Session.Hijack()
+	var wsUpLn = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer wsUpLn.Close()
+	let wsUpPort = wsUpLn.Port() as I64
+	let wsUpTask = spawn {
+		var c = match wsUpLn.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		defer c.Close()
+		c.SetReadTimeout(time.Duration.FromMillis(4000))
+		let hdrBuf = List[U8].WithCapacity(1024)
+		for !String.FromBytes(hdrBuf.AsSlice()).Contains("\r\n\r\n") {
+			match c.Read(hdrBuf, 1024) {
+				.Ok(n) => if n == 0 {
+					return false
+				}
+				.Err(_) => return false
+			}
+		}
+		let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+		if !V03WriteAllTcp(var c, resp.Bytes()) {
+			return false
+		}
+		let fb = List[U8].WithCapacity(64)
+		match c.Read(fb, 64) {
+			.Ok(n) => {
+				if n <= 0 {
+					return false
+				}
+				V03WriteAllTcp(var c, fb.AsSlice())
+			}
+			.Err(_) => false
+		}
+	}
+
+	var wsCfg = EdgeConfig.Default()
+	wsCfg.allowLoopbackUpstreams = true
+	wsCfg.wsIdleTimeoutMs = 2000
+	wsCfg.upstreams = [
+		UpstreamPoolConfig{
+			name: "ws-up"
+			policy: .WeightedRoundRobin
+			targets: [UpstreamTarget{ host: "127.0.0.1"; port: wsUpPort; weight: 1 }]
+		},
+	]
+	wsCfg.routes = [
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/ws/"
+			target: .Upstream("ws-up")
+			cacheTtlSec: 0
+		},
+	]
+	let wsEng = match EdgeEngine.New(wsCfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let wsSrv = match SmartEdgeServer.Bind(wsEng, "127.0.0.1:0") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	wsSrv.StartBackground()
+	defer wsSrv.Shutdown()
+
+	var hjCli = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), wsSrv.Port())) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer hjCli.Close()
+	let wsUpReq = "GET /ws/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	t.Assert(V03WriteAllTcp(var hjCli, wsUpReq.Bytes()))
+	let up101 = V03ReadUntilContains(var hjCli, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", 4096)
+	t.Assert(up101.Contains("101 Switching Protocols"))
+	let frame: List[U8] = [0x81u8, 0x04u8, b'p', b'i', b'n', b'g']
+	t.Assert(V03WriteAllTcp(var hjCli, frame.AsSlice()))
+	let echoBuf = List[U8].WithCapacity(32)
+	match hjCli.Read(echoBuf, 32) {
+		.Ok(n) => {
+			t.Equal(n, 6)
+			t.Assert(echoBuf.AsSlice() == frame.AsSlice())
+		}
+		.Err(e) => t.Fail("ws hijack echo failed: " + e.ToString())
+	}
+	hjCli.Close()
+	t.Assert(wsUpTask.Join())
+}

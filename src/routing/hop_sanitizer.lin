@@ -1,0 +1,476 @@
+//! RFC 9110 hop-by-hop header sanitizer, trusted-proxy forwarding header writer,
+//! outbound upstream request encoder, and strict upstream HTTP/1.1 response parser.
+
+import bytes
+import std.strings
+import edge.core as edge_core
+
+/// Returns `true` for RFC 9110 hop-by-hop headers that must be stripped before proxying (O(1) length dispatch).
+pub fun IsHopByHopHeader(lowerName: String) -> Bool {
+	match lowerName.Len() {
+		2 => lowerName == "te"
+		7 => lowerName == "trailer" || lowerName == "upgrade"
+		8 => lowerName == "trailers"
+		10 => lowerName == "connection" || lowerName == "keep-alive"
+		17 => lowerName == "transfer-encoding"
+		18 => lowerName == "proxy-authenticate"
+		19 => lowerName == "proxy-authorization"
+		_ => false
+	}
+}
+
+/// Fast check avoiding `Map` allocation when `Connection` is empty, `"keep-alive"`, or `"close"`.
+internal fun HasCustomConnectionTokens(connVal: String) -> Bool {
+	let n = connVal.Len()
+	if n == 0 {
+		return false
+	}
+	if n == 10 && (connVal == "keep-alive" || connVal == "Keep-Alive") {
+		return false
+	}
+	if n == 5 && (connVal == "close" || connVal == "Close") {
+		return false
+	}
+	let lower = connVal.Trim().ToAsciiLower()
+	lower.Len() > 0 && lower != "keep-alive" && lower != "close"
+}
+
+/// Parses RFC 9110 §7.6.1 `Connection` header tokens into a lowercase set of additional
+/// connection-scoped hop-by-hop header names that MUST be stripped by intermediaries.
+pub fun CollectConnectionHopHeaders(connVal: String) -> Map[String, Bool] {
+	let out: Map[String, Bool] = [:]
+	if connVal.Len() == 0 {
+		return out
+	}
+	let parts = connVal.Split(",")
+	var i: I64 = 0
+	for i < parts.Len() {
+		let tok = parts[i].Trim().ToAsciiLower()
+		if tok.Len() > 0 && tok != "close" && tok != "keep-alive" {
+			out.Set(tok, true)
+		}
+		i += 1
+	}
+	out
+}
+
+/// Returns `true` strictly when `clientIp` matches an explicitly configured trusted proxy IP.
+/// Fails closed (`false`) when `trustedProxies` is empty.
+pub fun IsTrustedProxy(clientIp: String, trustedProxies: List[String]) -> Bool {
+	if trustedProxies.Len() == 0 {
+		return false
+	}
+	let norm = clientIp.Trim().ToAsciiLower()
+	if norm.Len() == 0 {
+		return false
+	}
+	var i: I64 = 0
+	for i < trustedProxies.Len() {
+		if trustedProxies[i].Trim().ToAsciiLower() == norm {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+/// Formats a single RFC 7239 `Forwarded` element (`for=<ip>;proto=<proto>`), quoting IPv6 literals.
+internal fun FormatForwardedElement(clientIp: String, proto: String) -> String {
+	let ip = if clientIp.Len() > 0 {
+		clientIp
+	} else {
+		"unknown"
+	}
+	if ip.Contains(":") {
+		"for=\"[" + ip + "]\";proto=" + proto
+	} else {
+		"for=" + ip + ";proto=" + proto
+	}
+}
+
+/// Returns `true` if HTTP `method` is safe/idempotent for automatic upstream retry.
+pub fun IsIdempotentMethod(method: String) -> Bool {
+	method == "GET" || method == "HEAD" || method == "OPTIONS"
+}
+
+internal fun BuildUpstreamRequestHeadStr(
+	req: edge_core.EdgeRequest,
+	upstreamHostPort: String,
+	traceparent: String,
+	forwardedProto: String,
+	trustedProxies: List[String],
+	keepAlive: Bool,
+) -> String {
+	let sb = StringBuilder.WithCapacity(320)
+	sb.Append(req.method)
+	sb.Append(" ")
+	sb.Append(req.target)
+	sb.Append(" HTTP/1.1\r\nHost: ")
+	sb.Append(upstreamHostPort)
+	if keepAlive {
+		sb.Append("\r\nConnection: keep-alive\r\n")
+	} else {
+		sb.Append("\r\nConnection: close\r\n")
+	}
+
+	let connHdr = req.Header("connection")
+	let connHopOpt: ?Map[String, Bool] = if HasCustomConnectionTokens(connHdr) {
+		.Some(CollectConnectionHopHeaders(connHdr))
+	} else {
+		.None
+	}
+	let trusted = trustedProxies.Len() > 0 && IsTrustedProxy(req.clientIp, trustedProxies)
+	let proto = if forwardedProto.Len() > 0 {
+		forwardedProto
+	} else {
+		"http"
+	}
+	var xff = req.clientIp
+	var forwardedVal = FormatForwardedElement(req.clientIp, proto)
+	for k in req.headers.Keys() {
+		let isConnHop = match connHopOpt {
+			.Some(m) => m.Has(k)
+			.None => false
+		}
+		if k == "host" || IsHopByHopHeader(k) || isConnHop || k == "content-length" ||
+				k == "x-forwarded-proto" || k == "x-real-ip" ||
+				(traceparent.Len() > 0 && k == "traceparent") {
+			continue
+		}
+		let v = req.headers.GetOr(k, "")
+		if k == "x-forwarded-for" {
+			if trusted && v.Len() > 0 && !edge_core.ContainsCtlOrCrLf(v.Bytes()) {
+				xff = v + ", " + req.clientIp
+			}
+			continue
+		}
+		if k == "forwarded" {
+			if trusted && v.Len() > 0 && !edge_core.ContainsCtlOrCrLf(v.Bytes()) {
+				forwardedVal = v + ", " + FormatForwardedElement(req.clientIp, proto)
+			}
+			continue
+		}
+		sb.Append(k)
+		sb.Append(": ")
+		sb.Append(v)
+		sb.Append("\r\n")
+	}
+	if traceparent.Len() > 0 && !edge_core.ContainsCtlOrCrLf(traceparent.Bytes()) {
+		sb.Append("traceparent: ")
+		sb.Append(traceparent)
+		sb.Append("\r\n")
+	}
+	sb.Append("X-Forwarded-For: ")
+	sb.Append(xff)
+	sb.Append("\r\nX-Forwarded-Proto: ")
+	sb.Append(proto)
+	sb.Append("\r\nForwarded: ")
+	sb.Append(forwardedVal)
+	sb.Append("\r\nVia: 1.1 edge\r\n")
+	if req.body.Len() > 0 {
+		sb.Append("Content-Length: ")
+		sb.Append(req.body.Len().ToString())
+		sb.Append("\r\n")
+	}
+	sb.Append("\r\n")
+	sb.Build()
+}
+
+/// Encodes an outbound HTTP/1.1 proxy request, stripping RFC 9110 hop-by-hop + `Connection`-nominated
+/// headers, preventing untrusted `X-Forwarded-For`/`Forwarded`/`X-Forwarded-Proto`/`X-Real-IP`
+/// spoofing unless `req.clientIp` is in `trustedProxies`, and injecting `Via: 1.1 edge` + `traceparent`.
+pub fun BuildUpstreamRequestBytesTrusted(
+	req: edge_core.EdgeRequest,
+	upstreamHostPort: String,
+	traceparent: String,
+	forwardedProto: String,
+	trustedProxies: List[String],
+) -> List[U8] {
+	let head = BuildUpstreamRequestHeadStr(req, upstreamHostPort, traceparent, forwardedProto, trustedProxies, false)
+	let out = List[U8].WithCapacity(head.Len() + req.body.Len())
+	out.AppendSlice(head.Bytes())
+	if req.body.Len() > 0 {
+		out.AppendSlice(req.body.AsSlice())
+	}
+	out
+}
+
+/// Encodes an outbound HTTP/1.1 proxy request (fail-closed trusted-proxy mode: untrusted peer
+/// forwarding headers are stripped), stripping hop-by-hop + `Connection`-nominated headers and
+/// injecting `X-Forwarded-For`, `X-Forwarded-Proto`, `Forwarded`, `Via: 1.1 edge`, and `traceparent`.
+pub fun BuildUpstreamRequestBytesWithTrace(
+	req: edge_core.EdgeRequest,
+	upstreamHostPort: String,
+	traceparent: String,
+	forwardedProto: String,
+) -> List[U8] {
+	BuildUpstreamRequestBytesTrusted(req, upstreamHostPort, traceparent, forwardedProto, [])
+}
+
+/// Encodes an outbound HTTP/1.1 proxy request, stripping hop-by-hop headers and injecting
+/// `X-Forwarded-For`, `X-Forwarded-Proto`, and `Via: 1.1 edge`.
+pub fun BuildUpstreamRequestBytes(req: edge_core.EdgeRequest, upstreamHostPort: String) -> List[U8] {
+	BuildUpstreamRequestBytesWithTrace(req, upstreamHostPort, "", "http")
+}
+
+internal fun DecodeChunkedBody(raw: Slice[U8], maxResponseBytes: I64) -> List[U8] ! edge_core.EdgeError {
+	let out = List[U8].WithCapacity(256)
+	let total = raw.Len()
+	var cur: I64 = 0
+	var chunks: I64 = 0
+	for true {
+		let szEnd = edge_core.FindCrlfFrom(raw, cur)
+		if szEnd < 0 {
+			return .Err(edge_core.EdgeError.New(.UpstreamError, "truncated upstream chunked size line"))
+		}
+		var ts = cur
+		var te = szEnd
+		var si = cur
+		for si < szEnd {
+			if raw[si] == b';' {
+				te = si
+				break
+			}
+			si += 1
+		}
+		for ts < te && (raw[ts] == b' ' || raw[ts] == b'\t') {
+			ts += 1
+		}
+		for te > ts && (raw[te - 1] == b' ' || raw[te - 1] == b'\t') {
+			te -= 1
+		}
+		let chunkSz = match edge_core.ParseHexBytes(raw[ts..te]) {
+			.Some(n) => n
+			.None => return .Err(edge_core.EdgeError.New(.UpstreamError, "invalid upstream chunked size"))
+		}
+		cur = szEnd + 2
+		if chunkSz == 0 {
+			if total - cur < 2 || raw[cur] != b'\r' || raw[cur + 1] != b'\n' {
+				return .Err(edge_core.EdgeError.New(.UpstreamError, "malformed upstream chunked terminator"))
+			}
+			return .Ok(out)
+		}
+		chunks += 1
+		if chunks > 16384 {
+			return .Err(edge_core.EdgeError.New(.UpstreamError, "upstream chunked response exceeded chunk limit"))
+		}
+		if maxResponseBytes - out.Len() < chunkSz {
+			return .Err(edge_core.EdgeError.New(.PayloadTooLarge, "upstream chunked response exceeds maxResponseBytes"))
+		}
+		if total - cur < chunkSz + 2 {
+			return .Err(edge_core.EdgeError.New(.UpstreamError, "truncated upstream chunked payload"))
+		}
+		out.AppendSlice(raw[cur..cur + chunkSz])
+		if raw[cur + chunkSz] != b'\r' || raw[cur + chunkSz + 1] != b'\n' {
+			return .Err(edge_core.EdgeError.New(.UpstreamError, "missing CRLF after upstream chunk payload"))
+		}
+		cur += chunkSz + 2
+	}
+	.Ok(out)
+}
+
+internal struct ParsedUpstreamHeadMeta {
+	internal status: I64
+	internal headers: Map[String, String]
+	internal serverClose: Bool
+	internal isChunked: Bool
+	internal seenCl: Bool
+	internal expectedCl: I64
+}
+
+/// Parses an upstream HTTP/1.1 status line and headers from `raw[0..hdrEnd]` with zero-alloc
+/// byte scanning, strict CL/TE anti-smuggling checks, and RFC 9110 hop-by-hop stripping.
+internal fun ParseUpstreamHeadBlock(
+	raw: Slice[U8],
+	hdrEnd: I64,
+	maxResponseBytes: I64,
+) -> ParsedUpstreamHeadMeta ! edge_core.EdgeError {
+	let lineEnd = edge_core.FindCrlfFrom(raw, 0)
+	if lineEnd <= 0 || lineEnd > hdrEnd {
+		return .Err(edge_core.EdgeError.New(.UpstreamError, "malformed upstream status line"))
+	}
+	let statusSlice = raw[0..lineEnd]
+	var sp1: I64 = -1
+	var sp2: I64 = -1
+	var si: I64 = 0
+	for si < lineEnd {
+		if statusSlice[si] == b' ' {
+			if sp1 < 0 {
+				sp1 = si
+			} else {
+				sp2 = si
+				break
+			}
+		}
+		si += 1
+	}
+	if sp1 <= 0 || sp1 + 1 >= lineEnd {
+		return .Err(edge_core.EdgeError.New(.UpstreamError, "malformed upstream status line"))
+	}
+	let isHttp10 = sp1 >= 8 && statusSlice[0] == b'H' && statusSlice[5] == b'1' && statusSlice[6] == b'.' &&
+		statusSlice[7] == b'0'
+	let codeEnd = if sp2 > sp1 { sp2 } else { lineEnd }
+	let status = match edge_core.ParseStrictDecimalBytes(statusSlice[sp1 + 1..codeEnd]) {
+		.Some(c) => c
+		.None => return .Err(edge_core.EdgeError.New(.UpstreamError, "invalid upstream status code"))
+	}
+
+	let headers: Map[String, String] = [:]
+	var connHopOpt: ?Map[String, Bool] = .None
+	var serverClose = isHttp10
+	var isChunked = false
+	var seenTe = false
+	var seenCl = false
+	var expectedCl: I64 = -1
+	var pos = lineEnd + 2
+	for pos < hdrEnd {
+		let nextEnd = edge_core.FindCrlfFrom(raw, pos)
+		if nextEnd < 0 || nextEnd > hdrEnd {
+			break
+		}
+		let lineSlice = raw[pos..nextEnd]
+		if edge_core.ContainsCtlOrCrLf(lineSlice) {
+			return .Err(edge_core.EdgeError.New(.SmugglingBlocked, "control char in upstream response header"))
+		}
+		var col: I64 = -1
+		var ci: I64 = 0
+		for ci < lineSlice.Len() {
+			if lineSlice[ci] == b':' {
+				col = ci
+				break
+			}
+			ci += 1
+		}
+		if col > 0 {
+			var ns: I64 = 0
+			var ne = col
+			for ns < ne && (lineSlice[ns] == b' ' || lineSlice[ns] == b'\t') {
+				ns += 1
+			}
+			for ne > ns && (lineSlice[ne - 1] == b' ' || lineSlice[ne - 1] == b'\t') {
+				ne -= 1
+			}
+			let nameSlice = lineSlice[ns..ne]
+			let lower = match edge_core.MatchKnownLowerHeader(nameSlice) {
+				.Some(k) => k
+				.None => String.FromBytes(nameSlice).ToAsciiLower()
+			}
+			var vs = col + 1
+			var ve = lineSlice.Len()
+			for vs < ve && (lineSlice[vs] == b' ' || lineSlice[vs] == b'\t') {
+				vs += 1
+			}
+			for ve > vs && (lineSlice[ve - 1] == b' ' || lineSlice[ve - 1] == b'\t') {
+				ve -= 1
+			}
+			let valSlice = lineSlice[vs..ve]
+			if lower == "connection" {
+				let val = String.FromBytes(valSlice)
+				if val == "close" || val == "Close" || val.ToAsciiLower().Contains("close") {
+					serverClose = true
+				} else if isHttp10 && val.ToAsciiLower().Contains("keep-alive") {
+					serverClose = false
+				}
+				if HasCustomConnectionTokens(val) {
+					let extra = CollectConnectionHopHeaders(val)
+					match connHopOpt {
+						.Some(m) => {
+							for ek in extra.Keys() {
+								m.Set(ek, true)
+							}
+						}
+						.None => connHopOpt = .Some(extra)
+					}
+				}
+			} else if lower == "transfer-encoding" {
+				if seenCl {
+					return .Err(edge_core.EdgeError.New(.UpstreamError, "ambiguous upstream CL+TE response rejected"))
+				}
+				if seenTe || !edge_core.AsciiEqLower(valSlice, "chunked") {
+					return .Err(edge_core.EdgeError.New(.UpstreamError, "unsupported upstream Transfer-Encoding rejected"))
+				}
+				seenTe = true
+				isChunked = true
+			} else if lower == "content-length" {
+				if seenTe {
+					return .Err(edge_core.EdgeError.New(.UpstreamError, "ambiguous upstream TE+CL response rejected"))
+				}
+				if seenCl {
+					return .Err(edge_core.EdgeError.New(.UpstreamError, "duplicate upstream Content-Length rejected"))
+				}
+				let parsedCl = match edge_core.ParseStrictDecimalBytes(valSlice) {
+					.Some(n) => n
+					.None => return .Err(edge_core.EdgeError.New(.UpstreamError, "invalid upstream Content-Length"))
+				}
+				if parsedCl > maxResponseBytes {
+					return .Err(edge_core.EdgeError.New(.PayloadTooLarge, "upstream Content-Length exceeds maxResponseBytes"))
+				}
+				seenCl = true
+				expectedCl = parsedCl
+			}
+			if !IsHopByHopHeader(lower) && lower != "content-length" {
+				headers.Set(String.FromBytes(nameSlice), String.FromBytes(valSlice))
+			}
+		}
+		pos = nextEnd + 2
+	}
+	if let .Some(connHop) = connHopOpt {
+		let toDelete: List[String] = []
+		for hk in headers.Keys() {
+			if connHop.Has(hk.ToAsciiLower()) {
+				toDelete.Push(hk)
+			}
+		}
+		var di: I64 = 0
+		for di < toDelete.Len() {
+			_ = headers.Delete(toDelete[di])
+			di += 1
+		}
+	}
+	.Ok(ParsedUpstreamHeadMeta{
+		status: status
+		headers: headers
+		serverClose: serverClose
+		isChunked: isChunked
+		seenCl: seenCl
+		expectedCl: expectedCl
+	})
+}
+
+/// Parses an HTTP/1.1 upstream response buffer into `EdgeResponse`, decoding `Transfer-Encoding: chunked`
+/// when present, stripping hop-by-hop headers, and enforcing `maxResponseBytes`.
+pub fun ParseUpstreamResponse(raw: Slice[U8], maxResponseBytes: I64) -> edge_core.EdgeResponse ! edge_core.EdgeError {
+	let hdrEnd = bytes.FindBytesSlice(raw, "\r\n\r\n".Bytes())
+	if hdrEnd < 0 {
+		return .Err(edge_core.EdgeError.New(.UpstreamError, "incomplete upstream HTTP response"))
+	}
+	let meta = try ParseUpstreamHeadBlock(raw, hdrEnd, maxResponseBytes)
+	let bodyStart = hdrEnd + 4
+	let bodySlice = raw[bodyStart..raw.Len()]
+	let body = if meta.isChunked {
+		try DecodeChunkedBody(bodySlice, maxResponseBytes)
+	} else {
+		if bodySlice.Len() > maxResponseBytes {
+			return .Err(edge_core.EdgeError.New(.PayloadTooLarge, "upstream response exceeds maxResponseBytes"))
+		}
+		if meta.seenCl && bodySlice.Len() < meta.expectedCl {
+			return .Err(edge_core.EdgeError.New(.UpstreamError, "truncated upstream HTTP response body"))
+		}
+		let takeLen = if meta.seenCl && bodySlice.Len() > meta.expectedCl {
+			meta.expectedCl
+		} else {
+			bodySlice.Len()
+		}
+		let b = List[U8].WithCapacity(takeLen)
+		if takeLen > 0 {
+			b.AppendSlice(bodySlice[0..takeLen])
+		}
+		b
+	}
+	.Ok(edge_core.EdgeResponse{
+		status: meta.status
+		reason: edge_core.HttpReasonPhrase(meta.status)
+		headers: meta.headers
+		body: body
+	})
+}

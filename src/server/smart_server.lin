@@ -1,0 +1,350 @@
+//! High-performance `SmartEdgeServer` L7 ingress backed by `lin-community/smart-http`
+//! (`SmartHttpServer`, TLS 1.3/mTLS, SM2 TLCP, bounded streaming, `SwitchableProtocol`, and WebSocket hijack).
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import smart_http
+import smart_socket
+import std.net
+import edge.core as edge_core
+import edge.proxy as edge_proxy
+
+fun SplitListenHostPort(listenAddr: String) -> struct(String, U16) ! edge_core.EdgeError {
+	let addr = match net.SocketAddr.Parse(listenAddr) {
+		.Some(a) => a
+		.None => return .Err(edge_core.EdgeError.New(.ConfigError, "invalid listenAddr: " + listenAddr))
+	}
+	.Ok(.(addr.ip.ToString(), addr.port))
+}
+
+struct StreamReqState {
+	totalBytes: I64
+	smallBuf: List[U8]
+	streamed: Bool
+	rejected413: Bool
+}
+
+/// High-performance `edge` L7 server backed directly by `lin-community/smart-http`
+/// (`SmartHttpServer` + `RadixRouter` + `RequestCtxPool` + `SwitchableProtocol` / `Hijack` +
+/// optional TLS 1.3/mTLS & GM/T 0024 SM2 dual-cert TLCP).
+pub struct SmartEdgeServer {
+	engine: EdgeEngine
+	server: ^smart_http.SmartHttpServer
+	protocol: String
+}
+
+def SmartEdgeServer {
+	/// Binds plain HTTP/1.1 L7 ingress on `listenAddr` via `smart-http` (`maxKeepAliveRequests = 0`,
+	/// RFC 9112 smuggling guards, zero-leak `RequestCtxPool`, and upstream WebSocket hijack passthrough).
+	pub fun Bind(engine: EdgeEngine, listenAddr: String) -> SmartEdgeServer ! edge_core.EdgeError {
+		let hp = try SplitListenHostPort(listenAddr)
+		let cfg = engine.configStore.Current()
+		let httpCfg = BuildEdgeHttpServerConfig(cfg)
+		let handler = SmartEdgeHandler.New(engine, "http/1.1")
+		let eng = engine
+		var srv = smart_http.SmartHttpServer
+			.New(httpCfg, (var ctx: smart_http.RequestCtx) => { handler.ServeHttp(var ctx) })
+			.WithHijackHandler { _sess, var ctx, hconn => HandleHijackedWsUpstream(eng, ctx, hconn) }
+		match srv.Listen(hp.0, hp.1) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(edge_core.EdgeError.New(.Io, "smart-http listen failed: " + e.ToString()))
+		}
+		.Ok(SmartEdgeServer{ engine: engine; server: box srv; protocol: "http/1.1" })
+	}
+
+	/// Binds HTTPS (TLS 1.3 + optional mTLS) L7 ingress on `listenAddr` via `smart-http`'s `WithTls`.
+	/// Fails closed if `engine.certs` has no active validated TLS 1.3 configuration.
+	pub fun BindTls(engine: EdgeEngine, listenAddr: String) -> SmartEdgeServer ! edge_core.EdgeError {
+		let tlsCfg = match engine.certs.ActiveTls13Config() {
+			.Some(c) => c
+			.None => return .Err(edge_core.EdgeError.New(.ConfigError, "cannot bind SmartEdgeServer TLS without active TLS 1.3 config"))
+		}
+		let hp = try SplitListenHostPort(listenAddr)
+		let cfg = engine.configStore.Current()
+		let httpCfg = BuildEdgeHttpServerConfig(cfg)
+		let handler = SmartEdgeHandler.New(engine, "https")
+		var srv = smart_http.SmartHttpServer
+			.New(httpCfg, (var ctx: smart_http.RequestCtx) => { handler.ServeHttp(var ctx) })
+			.WithTls(tlsCfg)
+		match srv.Listen(hp.0, hp.1) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(edge_core.EdgeError.New(.Io, "smart-http TLS listen failed: " + e.ToString()))
+		}
+		.Ok(SmartEdgeServer{ engine: engine; server: box srv; protocol: "https" })
+	}
+
+	/// Binds GM/T 0024-2014 SM2 dual-certificate TLCP 1.1 L7 ingress on `listenAddr` via `smart-http`'s `WithTlcp`.
+	/// Fails closed if `engine.certs` has no active validated dual-cert TLCP configuration.
+	pub fun BindTlcp(engine: EdgeEngine, listenAddr: String) -> SmartEdgeServer ! edge_core.EdgeError {
+		let tlcpCfg = match engine.certs.ActiveTlcpConfig() {
+			.Some(c) => c
+			.None => return .Err(edge_core.EdgeError.New(
+				.ConfigError,
+				"cannot bind SmartEdgeServer TLCP without active dual-cert TLCP config",
+			))
+		}
+		let hp = try SplitListenHostPort(listenAddr)
+		let cfg = engine.configStore.Current()
+		let httpCfg = BuildEdgeHttpServerConfig(cfg)
+		let handler = SmartEdgeHandler.New(engine, "tlcp")
+		var srv = smart_http.SmartHttpServer
+			.New(httpCfg, (var ctx: smart_http.RequestCtx) => { handler.ServeHttp(var ctx) })
+			.WithTlcp(tlcpCfg)
+		match srv.Listen(hp.0, hp.1) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(edge_core.EdgeError.New(.Io, "smart-http TLCP listen failed: " + e.ToString()))
+		}
+		.Ok(SmartEdgeServer{ engine: engine; server: box srv; protocol: "tlcp" })
+	}
+
+	/// Binds a streaming-bounded `smart-http` ingress enforcing `maxBufferedBytes` per request while
+	/// accepting up to `cfg.maxBodyBytes` in O(chunk) memory without buffering full payloads in `RequestCtx`.
+	pub fun BindStreaming(
+		engine: EdgeEngine,
+		listenAddr: String,
+		maxBufferedBytes: I64,
+	) -> SmartEdgeServer ! edge_core.EdgeError {
+		let hp = try SplitListenHostPort(listenAddr)
+		let cfg = engine.configStore.Current()
+		var httpCfg = BuildEdgeHttpServerConfig(cfg)
+		let bufCap = if maxBufferedBytes > 0 {
+			maxBufferedBytes
+		} else {
+			65536
+		}
+		httpCfg.limits.maxBufferedBodyBytes = bufCap
+		let eng = engine
+		let maxBody = cfg.maxBodyBytes
+		let states = Mutex[Map[I64, StreamReqState]].New(Map[I64, StreamReqState].New())
+
+		var srv = smart_http.SmartHttpServer.New(
+			httpCfg,
+			(var ctx: smart_http.RequestCtx) => { ctx.Text(500, "streaming handler active") },
+		).WithStreamBodyHandler { var ctx, ev =>
+			let cid = ctx.CtxId()
+			match ev {
+				.Head => {
+					if ctx.ContentLength() > maxBody {
+						eng.metrics.blockedTotal.Inc()
+						ctx.Text(413, "payload exceeds maxBodyBytes")
+						return
+					}
+					states.With { m =>
+						(*m).Set(cid, StreamReqState{
+							totalBytes: 0
+							smallBuf: List[U8].New()
+							streamed: false
+							rejected413: false
+						})
+					}
+				}
+				.Chunk(chunk) => {
+					let over = states.With { m =>
+						var st = match (*m).Get(cid) {
+							.Some(v) => v
+							.None => StreamReqState{
+								totalBytes: 0
+								smallBuf: List[U8].New()
+								streamed: false
+								rejected413: false
+							}
+						}
+						st.totalBytes += chunk.Len()
+						if st.totalBytes > maxBody {
+							st.rejected413 = true
+							st.smallBuf.Clear()
+						} else if st.totalBytes > bufCap {
+							if !st.streamed {
+								st.streamed = true
+								st.smallBuf.Clear()
+							}
+						} else if !st.streamed {
+							st.smallBuf.AppendSlice(chunk)
+						}
+						(*m).Set(cid, st)
+						st.rejected413
+					}
+					if over {
+						eng.metrics.blockedTotal.Inc()
+						ctx.Text(413, "streamed body exceeds maxBodyBytes")
+					}
+				}
+				.End => {
+					let stOpt = states.With { m =>
+						let v = (*m).Get(cid)
+						_ = (*m).Delete(cid)
+						v
+					}
+					if let .Some(st) = stOpt {
+						if st.rejected413 {
+							ctx.Text(413, "streamed body exceeds maxBodyBytes")
+							return
+						}
+						if st.streamed {
+							let req = RequestCtxToEdgeRequest(ctx)
+							req.headers.Set("x-edge-stream", "true")
+							req.headers.Set("x-edge-stream-bytes", st.totalBytes.ToString())
+							let resp = eng.HandleRequestWithProto(req, "http/1.1")
+							ctx.SetHeader("X-Edge-Stream", "true")
+							ctx.SetHeader("X-Edge-Stream-Bytes", st.totalBytes.ToString())
+							WriteEdgeResponseToCtx(var ctx, resp)
+							return
+						}
+						let req = RequestCtxToEdgeRequest(ctx)
+						if st.smallBuf.Len() > 0 {
+							req.body.AppendSlice(st.smallBuf.AsSlice())
+						}
+						let resp = eng.HandleRequestWithProto(req, "http/1.1")
+						WriteEdgeResponseToCtx(var ctx, resp)
+					} else {
+						let req = RequestCtxToEdgeRequest(ctx)
+						let resp = eng.HandleRequestWithProto(req, "http/1.1")
+						WriteEdgeResponseToCtx(var ctx, resp)
+					}
+				}
+			}
+		}
+		match srv.Listen(hp.0, hp.1) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(edge_core.EdgeError.New(.Io, "smart-http streaming listen failed: " + e.ToString()))
+		}
+		.Ok(SmartEdgeServer{ engine: engine; server: box srv; protocol: "http/1.1" })
+	}
+
+	/// Binds plain HTTP/1.1 L7 ingress with `SwitchableProtocol` WebSocket/binary hot protocol upgrade
+	/// (`smart_http.WrapUpgradedProtocol` + zero-drop sticky frame delivery).
+	pub fun BindWithUpgradedProtocol(
+		engine: EdgeEngine,
+		listenAddr: String,
+		upgradedProto: smart_socket.Protocol[List[U8]],
+		onUpgradedFrame: smart_http.UpgradedFrameCallback,
+	) -> SmartEdgeServer ! edge_core.EdgeError {
+		let hp = try SplitListenHostPort(listenAddr)
+		let cfg = engine.configStore.Current()
+		let httpCfg = BuildEdgeHttpServerConfig(cfg)
+		var handler = SmartEdgeHandler.New(engine, "http/1.1")
+		handler.enableLocalUpgrade = true
+		let wrapped = smart_http.WrapUpgradedProtocol(upgradedProto)
+		let eng = engine
+
+		var srv = smart_http.SmartHttpServer
+			.New(httpCfg, (var ctx: smart_http.RequestCtx) => { handler.ServeHttp(var ctx) })
+			.WithUpgradeHandler { session, var ctx, sw =>
+				match smart_http.ValidateWebSocketUpgrade(ctx) {
+					.Ok(key) => {
+						let accept = smart_http.ComputeWebSocketAccept(key)
+						var resp = List[U8].WithCapacity(160)
+						_ = smart_http.EncodeWebSocketUpgradeResponse(accept, "", resp)
+						_ = session.WriteOwned(var resp)
+						sw.Switch(wrapped)
+						true
+					}
+					.Err(e) => {
+						eng.metrics.blockedTotal.Inc()
+						ctx.Text(e.statusCode, e.message)
+						false
+					}
+				}
+			}
+			.WithUpgradedFrameHandler(onUpgradedFrame)
+			.WithHijackHandler { _sess, var ctx, hconn => HandleHijackedWsUpstream(eng, ctx, hconn) }
+		match srv.Listen(hp.0, hp.1) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(edge_core.EdgeError.New(.Io, "smart-http upgrade listen failed: " + e.ToString()))
+		}
+		.Ok(SmartEdgeServer{ engine: engine; server: box srv; protocol: "http/1.1" })
+	}
+
+	pub fun Port(self) -> U16 {
+		(*self.server).BoundPort()
+	}
+
+	pub fun StartBackground(self) {
+		_ = (*self.server).Start()
+	}
+
+	pub fun ServeLoop(self) {
+		_ = (*self.server).Serve()
+	}
+
+	pub fun Shutdown(self) {
+		(*self.server).Shutdown()
+	}
+
+	pub fun ActiveConnections(self) -> I64 {
+		(*self.server).ActiveConnections()
+	}
+
+	/// Returns zero-leak `RequestCtxPool` reuse & explicit zeroization metrics from `smart-http`.
+	pub fun PoolStats(self) -> smart_http.PoolStatsSnapshot {
+		(*self.server).PoolStats()
+	}
+
+	/// Returns atomic connection/throughput telemetry from `smart-socket`.
+	pub fun Monitor(self) -> smart_socket.MonitorSnapshot {
+		(*self.server).Monitor()
+	}
+}
+
+fun HandleHijackedWsUpstream(engine: EdgeEngine, ctx: smart_http.RequestCtx, hconn: smart_socket.HijackedConn) {
+	let req = RequestCtxToEdgeRequest(ctx)
+	let upRouteOpt = engine.ResolveUpstreamRoute(req.path)
+	match hconn {
+		.Plain(rawTcp, tail) => {
+			var tcp = rawTcp
+			defer tcp.Close()
+			match upRouteOpt {
+				.Some(upRoute) => {
+					let trace = engine.tracer.StartRequestSpan(req, upRoute.2, "websocket")
+					match edge_proxy.ProxyWebSocketOverTcp(
+						var tcp,
+						tail.AsSlice(),
+						upRoute.1,
+						req,
+						engine.wsLimits,
+						trace.outboundTraceparent,
+					) {
+						.Ok(wsStatus) => engine.tracer.FinishRequestSpan(trace, wsStatus, "BYPASS", upRoute.0, 0)
+						.Err(e) => {
+							engine.metrics.blockedTotal.Inc()
+							let code = if e.kind == .BadRequest {
+								400
+							} else if e.kind == .SsrfBlocked {
+								403
+							} else {
+								502
+							}
+							let tx = List[U8].WithCapacity(256)
+							edge_core.SerializeHttp1ResponseInto(
+								tx,
+								edge_core.EdgeResponse.Text(code, e.message),
+								false,
+								false,
+							)
+							_ = edge_proxy.WriteAllTcp(var tcp, tx.AsSlice())
+							engine.tracer.FinishRequestSpan(trace, code, "BYPASS", upRoute.0, 0)
+						}
+					}
+				}
+				.None => {
+					let tx = List[U8].WithCapacity(128)
+					edge_core.SerializeHttp1ResponseInto(
+						tx,
+						edge_core.EdgeResponse.Text(404, "no ws upstream"),
+						false,
+						false,
+					)
+					_ = edge_proxy.WriteAllTcp(var tcp, tx.AsSlice())
+				}
+			}
+		}
+		.Tls(tlsStream, _tail) => {
+			var ts = tlsStream
+			ts.Close()
+		}
+		.Custom(customTr, _tail) => {
+			let closeFn = customTr.close
+			closeFn()
+		}
+	}
+}

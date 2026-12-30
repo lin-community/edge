@@ -1,0 +1,218 @@
+//! HTTP cacheability helpers (`ETag`, `Cache-Control`, RFC 7233 `Range`), cached response builder,
+//! concurrent `SingleflightGroup`, and monotonic clock helper.
+
+import std.strings
+import std.time
+import storage
+import edge.core as edge_core
+
+internal fun FormatWeakEtagFromCrc(crc: U32, bodyLen: I64) -> String {
+	let hexChars = "0123456789abcdef"
+	let sb = StringBuilder.WithCapacity(24)
+	sb.Append("W/\"")
+	var shift: I64 = 28
+	for shift >= 0 {
+		let nib = ((crc >> (shift as U32)) & 0x0Fu32) as I64
+		sb.AppendByte(hexChars.ByteAt(nib))
+		shift -= 4
+	}
+	sb.AppendByte(b'-')
+	sb.Append(bodyLen.ToString())
+	sb.AppendByte(b'"')
+	sb.Build()
+}
+
+/// Computes a deterministic weak ETag `"W/\"<crc32c_hex>-<len>\""` using `storage.Crc32c`.
+pub fun ComputeWeakEtag(body: Slice[U8]) -> String {
+	FormatWeakEtagFromCrc(storage.Crc32c(body), body.Len())
+}
+
+/// Parses `Cache-Control` header for cacheability (`no-store`/`private` -> bypass, `max-age=N`).
+/// Returns `(-1)` when cache must be bypassed, or TTL seconds (`>= 0`).
+pub fun ParseCacheControlTtl(headerVal: String, defaultTtlSec: I64) -> I64 {
+	if headerVal.Len() == 0 {
+		return defaultTtlSec
+	}
+	let lower = headerVal.ToAsciiLower()
+	if lower.Contains("no-store") || lower.Contains("private") {
+		return -1
+	}
+	let parts = lower.Split(",")
+	var i: I64 = 0
+	for i < parts.Len() {
+		let p = parts[i].Trim()
+		if p.StartsWith("max-age=") {
+			let numStr = p.Slice(8, p.Len()).Trim()
+			if let .Some(sec) = edge_core.ParseStrictDecimalI64(numStr) {
+				return sec
+			}
+		}
+		i += 1
+	}
+	defaultTtlSec
+}
+
+/// Parses a single HTTP `Range: bytes=start-end` header against `totalLen`.
+/// Returns `.Ok(.Some((start, endInclusive)))`, `.Ok(.None)` if no Range header, or `.Err` for 416.
+pub fun ParseByteRange(rangeHeader: String, totalLen: I64) -> ?struct(I64, I64) ! edge_core.EdgeError {
+	let h = rangeHeader.Trim().ToAsciiLower()
+	if h.Len() == 0 {
+		return .Ok(.None)
+	}
+	if !h.StartsWith("bytes=") || h.Contains(",") {
+		return .Err(edge_core.EdgeError.New(.BadRequest, "unsupported Range header"))
+	}
+	if totalLen <= 0 {
+		return .Err(edge_core.EdgeError.New(.BadRequest, "range not satisfiable on empty body"))
+	}
+	let spec = h.Slice(6, h.Len()).Trim()
+	let dash = match spec.IndexOf("-") {
+		.Some(idx) => idx
+		.None => return .Err(edge_core.EdgeError.New(.BadRequest, "malformed Range header"))
+	}
+	let left = spec.Slice(0, dash).Trim()
+	let right = spec.Slice(dash + 1, spec.Len()).Trim()
+	if left.Len() == 0 {
+		// Suffix range `bytes=-N`
+		let suf = match edge_core.ParseStrictDecimalI64(right) {
+			.Some(v) => if v > 0 {
+				v
+			} else {
+				return .Err(edge_core.EdgeError.New(.BadRequest, "empty suffix range"))
+			}
+			.None => return .Err(edge_core.EdgeError.New(.BadRequest, "invalid suffix range"))
+		}
+		let start = if suf >= totalLen { 0 } else { totalLen - suf }
+		return .Ok(.Some(.(start, totalLen - 1)))
+	}
+	let start = match edge_core.ParseStrictDecimalI64(left) {
+		.Some(v) => v
+		.None => return .Err(edge_core.EdgeError.New(.BadRequest, "invalid range start"))
+	}
+	if start >= totalLen {
+		return .Err(edge_core.EdgeError.New(.BadRequest, "range start beyond body length"))
+	}
+	let endInc = if right.Len() == 0 {
+		totalLen - 1
+	} else {
+		match edge_core.ParseStrictDecimalI64(right) {
+			.Some(v) => if v >= totalLen { totalLen - 1 } else { v }
+			.None => return .Err(edge_core.EdgeError.New(.BadRequest, "invalid range end"))
+		}
+	}
+	if endInc < start {
+		return .Err(edge_core.EdgeError.New(.BadRequest, "range end < start"))
+	}
+	.Ok(.Some(.(start, endInc)))
+}
+
+/// Builds an HTTP response from a cached entry, honoring `If-None-Match` (`304`) and `Range` (`206`/`416`).
+pub fun BuildCachedHttpResponse(
+	entry: CachedEntry,
+	req: edge_core.EdgeRequest,
+	cacheLabel: String,
+) -> edge_core.EdgeResponse {
+	let inm = req.Header("if-none-match").Trim()
+	if inm.Len() > 0 && (inm == entry.etag || inm == "*") {
+		let r304 = edge_core.EdgeResponse.Empty(304)
+		r304.headers.Set("ETag", entry.etag)
+		r304.headers.Set("X-Cache", cacheLabel)
+		return r304
+	}
+	let rangeHdr = req.Header("range")
+	if rangeHdr.Len() > 0 {
+		match ParseByteRange(rangeHdr, entry.body.Len()) {
+			.Ok(.Some(bounds)) => {
+				let start = bounds.0
+				let endInc = bounds.1
+				let sliceLen = endInc - start + 1
+				let part = List[U8].WithCapacity(sliceLen)
+				part.AppendSlice(entry.body.AsSlice()[start..endInc + 1])
+				let r206 = edge_core.EdgeResponse.New(206, entry.contentType, part)
+				r206.headers.Set("ETag", entry.etag)
+				r206.headers.Set("Accept-Ranges", "bytes")
+				r206.headers.Set(
+					"Content-Range",
+					"bytes " + start.ToString() + "-" + endInc.ToString() + "/" + entry.body.Len().ToString(),
+				)
+				r206.headers.Set("X-Cache", cacheLabel)
+				return r206
+			}
+			.Ok(.None) => {}
+			.Err(_) => {
+				let r416 = edge_core.EdgeResponse.Empty(416)
+				r416.headers.Set("Content-Range", "bytes */" + entry.body.Len().ToString())
+				r416.headers.Set("X-Cache", cacheLabel)
+				return r416
+			}
+		}
+	}
+	let resp = edge_core.EdgeResponse.New(entry.status, entry.contentType, entry.body)
+	resp.headers.Set("ETag", entry.etag)
+	resp.headers.Set("Accept-Ranges", "bytes")
+	resp.headers.Set("X-Cache", cacheLabel)
+	resp
+}
+
+struct InflightCall {
+	waiters: List[Channel[edge_core.EdgeResponse]]
+}
+
+struct SingleflightState {
+	inflight: Map[String, ^InflightCall]
+}
+
+/// True concurrent Singleflight group coalescing N simultaneous misses for the same key into
+/// exactly 1 upstream/origin execution (`--race` safe).
+pub struct SingleflightGroup {
+	state: ^SingleflightState
+	lock: edge_core.EdgeLock
+}
+
+def SingleflightGroup {
+	pub fun New() -> SingleflightGroup {
+		SingleflightGroup{
+			state: box SingleflightState{ inflight: [:] }
+			lock: edge_core.EdgeLock.New()
+		}
+	}
+
+	/// Executes `loader()` at most once for all concurrent callers sharing `key`, broadcasting
+	/// the resulting `EdgeResponse` to every coalesced waiter.
+	pub fun Do(self, key: String, loader: () -> edge_core.EdgeResponse) -> edge_core.EdgeResponse {
+		self.lock.Lock()
+		if let .Some(call) = (*self.state).inflight.Get(key) {
+			let ch: Channel[edge_core.EdgeResponse] = Channel[edge_core.EdgeResponse].New(1)
+			(*call).waiters.Push(ch)
+			self.lock.Unlock()
+			return match <-ch {
+				.Some(resp) => resp
+				.None => edge_core.EdgeResponse.Text(502, "singleflight channel closed")
+			}
+		}
+		let call = box InflightCall{ waiters: [] }
+		(*self.state).inflight.Set(key, call)
+		self.lock.Unlock()
+
+		let result = loader()
+
+		self.lock.Lock()
+		_ = (*self.state).inflight.Delete(key)
+		let waiters = (*call).waiters
+		self.lock.Unlock()
+
+		var i: I64 = 0
+		for i < waiters.Len() {
+			let wch = waiters[i]
+			_ = wch.TrySend(result)
+			i += 1
+		}
+		result
+	}
+}
+
+/// Monotonic wall-clock helper in milliseconds.
+@NoGC
+pub fun NowMillis() -> I64 {
+	time.NowNanos() / 1_000_000
+}

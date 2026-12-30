@@ -76,8 +76,7 @@ def EdgeTracer {
 	/// Extracts optional remote W3C `traceparent`/`tracestate` from `req.headers`, starts a
 	/// Server span with bounded low-cardinality attributes, and returns the outbound W3C headers.
 	pub fun StartRequestSpan(self, req: edge_core.EdgeRequest, routeLabel: String, protocol: String) -> RequestTrace {
-		let parentCtx = otel.ExtractHeaders(req.headers)
-		let inherited = parentCtx.IsValid()
+		let hasRemoteTrace = req.headers.Has("traceparent")
 		let safeMethod = SafeMethodLabel(req.method)
 		let safeRoute = NormalizeRouteLabel(routeLabel)
 		let safeProto = if protocol.Len() > 0 && protocol.Len() <= 16 {
@@ -92,8 +91,15 @@ def EdgeTracer {
 		]
 		let opts = otel.SpanOptions.Default().WithKind(.Server).WithAttributes(attrs)
 		let spanName = safeMethod + " " + safeRoute
-		let span = if inherited {
-			self.tracer.StartSpanFromContextWithOptions(spanName, parentCtx, opts)
+		var inherited = false
+		let span = if hasRemoteTrace {
+			let parentCtx = otel.ExtractHeaders(req.headers)
+			inherited = parentCtx.IsValid()
+			if inherited {
+				self.tracer.StartSpanFromContextWithOptions(spanName, parentCtx, opts)
+			} else {
+				self.tracer.StartSpanWithOptions(spanName, opts)
+			}
 		} else {
 			self.tracer.StartSpanWithOptions(spanName, opts)
 		}

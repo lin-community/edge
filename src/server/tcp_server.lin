@@ -1,0 +1,292 @@
+//! Multi-coroutine HTTP/1.1 Keep-Alive `EdgeServer` built on `std.net.TcpListener` + `spawn`.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import core.atomic
+import std.net
+import std.time
+import edge.core as edge_core
+import edge.proxy as edge_proxy
+
+/// Real multi-coroutine HTTP/1.1 Keep-Alive server built directly on `std.net.TcpListener` + `spawn`.
+pub struct EdgeServer {
+	engine: EdgeEngine
+	listener: net.TcpListener
+	boundPort: U16
+	stopped: ^atomic.Bool
+	inFlight: ^atomic.I64
+}
+
+def EdgeServer {
+	/// Binds `listenAddr` (e.g. `"127.0.0.1:0"` or `"127.0.0.1:8080"`) and prepares to serve.
+	pub fun Bind(engine: EdgeEngine, listenAddr: String) -> EdgeServer ! edge_core.EdgeError {
+		let addr = match net.SocketAddr.Parse(listenAddr) {
+			.Some(a) => a
+			.None => return .Err(edge_core.EdgeError.New(.ConfigError, "invalid listenAddr: " + listenAddr))
+		}
+		let ln = match net.TcpListener.Listen(addr) {
+			.Ok(l) => l
+			.Err(e) => return .Err(edge_core.EdgeError.New(.Io, "listen failed: " + e.ToString()))
+		}
+		let port = ln.Port()
+		.Ok(EdgeServer{
+			engine: engine
+			listener: ln
+			boundPort: port
+			stopped: box atomic.Bool.New(false)
+			inFlight: box atomic.I64.New(0)
+		})
+	}
+
+	pub fun Port(self) -> U16 {
+		self.boundPort
+	}
+
+	/// Returns the number of currently active in-flight connections/requests.
+	pub fun ActiveRequests(self) -> I64 {
+		(*self.inFlight).Load()
+	}
+
+	/// Starts the background accept loop (returns immediately; stop via `Shutdown()`).
+	pub fun StartBackground(self) {
+		let srv = self
+		_ = spawn { srv.ServeLoop() }
+	}
+
+	/// Runs the blocking accept loop until `Shutdown()` is called.
+	pub fun ServeLoop(self) {
+		let ln = self.listener
+		for !(*self.stopped).Load() {
+			match ln.Accept() {
+				.Ok(stream) => {
+					if (*self.stopped).Load() {
+						var s = stream
+						s.Close()
+						break
+					}
+					let eng = self.engine
+					let flt = self.inFlight
+					let stopFlag = self.stopped
+					_ = (*flt).FetchAdd(1)
+					_ = spawn {
+						defer {
+							_ = (*flt).FetchSub(1)
+						}
+						HandleTcpConnectionWithStop(eng, stream, stopFlag)
+					}
+				}
+				.Err(_) => {
+					if (*self.stopped).Load() {
+						break
+					}
+					time.SleepMillis(2)
+				}
+			}
+		}
+	}
+
+	/// Signals graceful shutdown and unblocks `Accept()`.
+	pub fun Shutdown(self) {
+		(*self.stopped).Store(true)
+		var ln = self.listener
+		ln.Close()
+	}
+
+	/// Stops accepting new connections and waits up to `timeoutMs` for all in-flight requests to drain.
+	/// Returns `true` when all in-flight requests drained cleanly before `timeoutMs`.
+	pub fun ShutdownAndDrain(self, timeoutMs: I64) -> Bool {
+		self.Shutdown()
+		let limit = if timeoutMs > 0 { timeoutMs } else { 5000 }
+		var waited: I64 = 0
+		for (*self.inFlight).Load() > 0 && waited < limit {
+			time.SleepMillis(10)
+			waited += 10
+		}
+		(*self.inFlight).Load() == 0
+	}
+}
+
+fun HandleTcpConnectionWithStop(engine: EdgeEngine, stream0: net.TcpStream, stopped: ^atomic.Bool) {
+	var stream = stream0
+	defer stream.Close()
+	_ = stream.SetNoDelay(true)
+	stream.SetReadTimeout(time.Duration.FromMillis(10000))
+	stream.SetWriteTimeout(time.Duration.FromMillis(10000))
+
+	let clientIp = match stream.PeerAddr() {
+		.Ok(addr) => addr.ip.ToString()
+		.Err(_) => "unknown"
+	}
+	let cfg = engine.configStore.Current()
+	let maxBody = cfg.maxBodyBytes
+	let streamThreshold = if cfg.streamThresholdBytes > 0 {
+		cfg.streamThresholdBytes
+	} else {
+		edge_core.DEFAULT_STREAM_THRESHOLD_BYTES
+	}
+	let maxRxBytes = edge_core.MAX_REQUEST_LINE_BYTES + edge_core.MAX_HEADERS * 256 + maxBody * 2 + 8192
+	let rxBuf = List[U8].WithCapacity(4096)
+	let txBuf = List[U8].WithCapacity(4096)
+	var handled: I64 = 0
+
+	for handled < edge_core.MAX_KEEPALIVE_REQUESTS {
+		// Inspect request head first so WebSocket upgrades and large-body streaming take
+		// their dedicated zero-buffer paths BEFORE buffering multi-MiB bodies into rxBuf.
+		let headOpt = match edge_proxy.TryParseHttp1RequestHead(rxBuf.AsSlice(), maxBody, clientIp) {
+			.Ok(opt) => opt
+			.Err(e) => {
+				engine.metrics.blockedTotal.Inc()
+				let code = if e.kind == .PayloadTooLarge { 413 } else { 400 }
+				txBuf.Clear()
+				edge_core.SerializeHttp1ResponseInto(txBuf, edge_core.EdgeResponse.Text(code, e.message), false, false)
+				_ = edge_proxy.WriteAllTcp(var stream, txBuf.AsSlice())
+				return
+			}
+		}
+		if let .Some(head) = headOpt {
+			// Never allow plaintext clients to spoof a verified mTLS client CN header.
+			_ = head.request.headers.Delete("x-tls-client-cn")
+			if edge_proxy.IsWebSocketUpgradeRequest(head.request) {
+				if let .Some(upRoute) = engine.ResolveUpstreamRoute(head.request.path) {
+					let trace = engine.tracer.StartRequestSpan(head.request, upRoute.2, "websocket")
+					let initialWs = rxBuf.AsSlice()[head.headerEndBytes..rxBuf.Len()]
+					match edge_proxy.ProxyWebSocketOverTcp(
+						var stream,
+						initialWs,
+						upRoute.1,
+						head.request,
+						engine.wsLimits,
+						trace.outboundTraceparent,
+					) {
+						.Ok(wsStatus) => {
+							engine.tracer.FinishRequestSpan(trace, wsStatus, "BYPASS", upRoute.0, 0)
+						}
+						.Err(e) => {
+							engine.metrics.blockedTotal.Inc()
+							let code = if e.kind == .BadRequest {
+								400
+							} else if e.kind == .SsrfBlocked {
+								403
+							} else {
+								502
+							}
+							txBuf.Clear()
+							edge_core.SerializeHttp1ResponseInto(
+								txBuf,
+								edge_core.EdgeResponse.Text(code, e.message),
+								false,
+								false,
+							)
+							_ = edge_proxy.WriteAllTcp(var stream, txBuf.AsSlice())
+							engine.tracer.FinishRequestSpan(trace, code, "BYPASS", upRoute.0, 0)
+						}
+					}
+					return
+				}
+			}
+
+			// Large-body streaming pass-through (only for non-chunked requests so chunked decoding is never bypassed).
+			let wantsStream = head.hasContentLength && head.contentLength >= streamThreshold &&
+				!edge_proxy.IsGrpcRequest(head.request)
+			let explicitStream = !head.isChunked && head.request.Header("x-edge-stream") == "1"
+			if wantsStream || explicitStream {
+				if let .Some(upRoute) = engine.ResolveUpstreamRoute(head.request.path) {
+					let trace = engine.tracer.StartRequestSpan(head.request, upRoute.2, "http/1.1")
+					let initialBody = rxBuf.AsSlice()[head.headerEndBytes..rxBuf.Len()]
+					match edge_proxy.StreamForwardTcpToUpstream(
+						var stream,
+						initialBody,
+						upRoute.1,
+						head,
+						maxBody,
+						trace.outboundTraceparent,
+					) {
+						.Ok(stCode) => {
+							engine.tracer.FinishRequestSpan(trace, stCode, "BYPASS", upRoute.0, 0)
+						}
+						.Err(e) => {
+							let code = if e.kind == .PayloadTooLarge {
+								413
+							} else if e.kind == .BadRequest {
+								400
+							} else {
+								502
+							}
+							txBuf.Clear()
+							edge_core.SerializeHttp1ResponseInto(
+								txBuf,
+								edge_core.EdgeResponse.Text(code, e.message),
+								false,
+								false,
+							)
+							_ = edge_proxy.WriteAllTcp(var stream, txBuf.AsSlice())
+							engine.tracer.FinishRequestSpan(trace, code, "BYPASS", upRoute.0, 0)
+						}
+					}
+					return
+				}
+			}
+		}
+
+		// Standard buffered Keep-Alive path (CDN cache, Singleflight, static, lin-fn, gRPC, small proxy).
+		let parsedOpt = match edge_core.ParseHttp1Request(rxBuf.AsSlice(), maxBody, clientIp) {
+			.Ok(opt) => opt
+			.Err(e) => {
+				engine.metrics.blockedTotal.Inc()
+				let code = if e.kind == .PayloadTooLarge { 413 } else { 400 }
+				txBuf.Clear()
+				edge_core.SerializeHttp1ResponseInto(txBuf, edge_core.EdgeResponse.Text(code, e.message), false, false)
+				_ = edge_proxy.WriteAllTcp(var stream, txBuf.AsSlice())
+				return
+			}
+		}
+		match parsedOpt {
+			.Some(parsed) => {
+				let rem = rxBuf.Len() - parsed.consumedBytes
+				if rem <= 0 {
+					rxBuf.Clear()
+				} else {
+					let next = List[U8].WithCapacity(rem)
+					next.AppendSlice(rxBuf.AsSlice()[parsed.consumedBytes..rxBuf.Len()])
+					rxBuf.Clear()
+					rxBuf.AppendSlice(next.AsSlice())
+				}
+				_ = parsed.request.headers.Delete("x-tls-client-cn")
+				let resp = engine.HandleRequest(parsed.request)
+				let keepAlive = parsed.request.keepAlive && !(*stopped).Load() &&
+					handled + 1 < edge_core.MAX_KEEPALIVE_REQUESTS
+				txBuf.Clear()
+				edge_core.SerializeHttp1ResponseInto(txBuf, resp, keepAlive, parsed.request.method == "HEAD")
+				if !edge_proxy.WriteAllTcp(var stream, txBuf.AsSlice()) {
+					return
+				}
+				handled += 1
+				if !keepAlive || (*stopped).Load() {
+					return
+				}
+			}
+			.None => {
+				if rxBuf.Len() >= maxRxBytes {
+					engine.metrics.blockedTotal.Inc()
+					txBuf.Clear()
+					edge_core.SerializeHttp1ResponseInto(
+						txBuf,
+						edge_core.EdgeResponse.Text(413, "request exceeds framing buffer limit"),
+						false,
+						false,
+					)
+					_ = edge_proxy.WriteAllTcp(var stream, txBuf.AsSlice())
+					return
+				}
+				match stream.Read(rxBuf, 16384) {
+					.Ok(n) => {
+						if n == 0 {
+							return
+						}
+					}
+					.Err(_) => return
+				}
+			}
+		}
+	}
+}

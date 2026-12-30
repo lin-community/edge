@@ -18,7 +18,11 @@ pub struct GrpcFrame {
 
 /// Returns `true` if `req` carries a gRPC content type (`application/grpc` or `application/grpc+*`).
 pub fun IsGrpcRequest(req: edge_core.EdgeRequest) -> Bool {
-	let ct = req.Header("content-type").ToAsciiLower().Trim()
+	let rawCt = req.Header("content-type")
+	if rawCt.Len() < 16 {
+		return false
+	}
+	let ct = rawCt.ToAsciiLower().Trim()
 	ct == "application/grpc" || ct.StartsWith("application/grpc+") || ct.StartsWith("application/grpc;")
 }
 

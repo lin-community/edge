@@ -1,0 +1,304 @@
+//! Dynamic upstream hot-swap, Nacos/etcd discovery adapters, and OpenTelemetry tracing tests.
+
+@file:When(BuildTarget.IS_TEST)
+
+import nacos
+import otel
+import std.strings
+import std.testing
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV02DynamicUpstreamHotSwapAndDiscoveryAdapters(t: ^testing.Test) {
+	// 1. Test Nacos & etcd pure mapping helpers
+	let nInsts: List[nacos.ServiceInstance] = [
+		nacos.ServiceInstance{
+			ip: "10.0.0.1"
+			port: 8080
+			weight: 3.0
+			healthy: true
+		},
+		nacos.ServiceInstance{
+			ip: "10.0.0.2"
+			port: 8081
+			weight: 2.0
+			healthy: false
+		},
+	]
+	let mappedNacos = match MapNacosInstancesToTargets(nInsts) {
+		.Ok(ts) => ts
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(mappedNacos.Len(), 1)
+	t.Equal(mappedNacos[0].host, "10.0.0.1")
+	t.Equal(mappedNacos[0].port, 8080)
+	t.Equal(mappedNacos[0].weight, 3)
+
+	let e1 = match ParseEtcdEndpointValue("10.0.0.5:9090:4") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(e1.host, "10.0.0.5")
+	t.Equal(e1.port, 9090)
+	t.Equal(e1.weight, 4)
+	let e2 = match ParseEtcdEndpointValue("[::1]:8443:2") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(e2.host, "::1")
+	t.Equal(e2.port, 8443)
+	t.Assert(ParseEtcdEndpointValue("bad-no-port").IsErr())
+
+	// 2. Live loopback dynamic upstream snapshot hot-swap (origin-v1 -> origin-v2) + graceful drain!
+	var ln1 = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer ln1.Close()
+	let p1 = ln1.Port() as I64
+
+	var ln2 = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer ln2.Close()
+	let p2 = ln2.Port() as I64
+
+	let t1 = spawn {
+		var c = match ln1.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		defer c.Close()
+		let tmp = List[U8].WithCapacity(512)
+		_ = c.Read(tmp, 512)
+		let resp = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\norigin-v1"
+		WriteAllTcp(var c, resp.Bytes())
+	}
+	let t2 = spawn {
+		var c = match ln2.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		defer c.Close()
+		let tmp = List[U8].WithCapacity(512)
+		_ = c.Read(tmp, 512)
+		let resp = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\norigin-v2"
+		WriteAllTcp(var c, resp.Bytes())
+	}
+
+	var cfg = EdgeConfig.Default()
+	cfg.allowLoopbackUpstreams = true
+	cfg.upstreams = [
+		UpstreamPoolConfig{
+			name: "dyn"
+			policy: .WeightedRoundRobin
+			targets: [UpstreamTarget{ host: "127.0.0.1"; port: p1; weight: 1 }]
+		},
+	]
+	cfg.routes = [
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/dyn/"
+			target: .Upstream("dyn")
+			cacheTtlSec: 0
+		},
+	]
+	let engine = match EdgeEngine.New(cfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pool = match engine.pools.Get("dyn") {
+		.Some(p) => p
+		.None => {
+			t.Fail("missing dyn pool")
+			return
+		}
+	}
+
+	// Request #1 hits origin-v1
+	let r1 = engine.HandleRequest(EdgeRequest.Simple("GET", "/dyn/hello"))
+	t.Equal(r1.status, 200)
+	t.Equal(String.FromBytes(r1.body.AsSlice()), "origin-v1")
+	t.Assert(t1.Join())
+
+	// Simulate an in-flight connection on origin-v1 while swapping snapshot to origin-v2
+	let inflight = match pool.PickNodeTarget() {
+		.Some(p) => p
+		.None => {
+			t.Fail("expected node")
+			return
+		}
+	}
+	let watcher = StaticSnapshotWatcher.New(
+		"test-discovery",
+		[UpstreamTarget{ host: "127.0.0.1"; port: p2; weight: 1 }],
+	)
+	let syncer = DynamicUpstreamSyncer.New(pool, watcher)
+	let newEpoch = match syncer.SyncOnce() {
+		.Ok(ep) => ep
+		.Err(e) => {
+			t.Fail("SyncOnce failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(newEpoch, 2)
+	// Old node with in-flight request is draining (graceful drain)
+	t.Equal(pool.DrainingCount(), 1)
+
+	// Request #2 immediately routes to origin-v2
+	let r2 = engine.HandleRequest(EdgeRequest.Simple("GET", "/dyn/hello"))
+	t.Equal(r2.status, 200)
+	t.Equal(String.FromBytes(r2.body.AsSlice()), "origin-v2")
+	t.Assert(t2.Join())
+
+	// Finishing in-flight connection on old node completes graceful drain
+	pool.FinishNodeTarget(inflight.1, true)
+	t.Equal(pool.DrainingCount(), 0)
+
+	// Fail-closed: invalid snapshot (empty) leaves pool untouched at epoch 2
+	watcher.SetTargets([])
+	t.Assert(syncer.SyncOnce().IsErr())
+	t.Equal(pool.SnapshotEpoch(), 2)
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV02OtelTraceparentPropagationAndLowCardinalitySpans(t: ^testing.Test) {
+	var upLn = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer upLn.Close()
+	let upPort = upLn.Port() as I64
+
+	let parentTraceId = "4bf92f3577b34da6a3ce929d0e0e4736"
+	let parentSpanId = "00f067aa0ba902b7"
+	let inboundTp = "00-" + parentTraceId + "-" + parentSpanId + "-01"
+
+	let upTask = spawn {
+		var c = match upLn.Accept() {
+			.Ok(s) => s
+			.Err(_) => return ""
+		}
+		defer c.Close()
+		let buf = List[U8].WithCapacity(1024)
+		for !String.FromBytes(buf.AsSlice()).Contains("\r\n\r\n") {
+			match c.Read(buf, 1024) {
+				.Ok(n) => if n == 0 {
+					break
+				}
+				.Err(_) => break
+			}
+		}
+		let raw = String.FromBytes(buf.AsSlice())
+		let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: public, max-age=60\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"ok\":true  }"
+		_ = WriteAllTcp(var c, resp.Bytes())
+		raw
+	}
+
+	var cfg = EdgeConfig.Default()
+	cfg.allowLoopbackUpstreams = true
+	cfg.upstreams = [
+		UpstreamPoolConfig{
+			name: "traced-api"
+			policy: .WeightedRoundRobin
+			targets: [UpstreamTarget{ host: "127.0.0.1"; port: upPort; weight: 1 }]
+		},
+	]
+	cfg.routes = [
+		RouteRule{
+			matchKind: .Prefix
+			pattern: "/api/"
+			target: .Upstream("traced-api")
+			cacheTtlSec: 60
+		},
+	]
+	let engine = match EdgeEngine.New(cfg) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Request #1 (cache MISS) with W3C traceparent + sensitive auth header + high-cardinality query
+	let req1 = EdgeRequest.Simple("GET", "/api/items?user_id=999999")
+	req1.headers.Set("traceparent", inboundTp)
+	req1.headers.Set("authorization", "Bearer top-secret-token")
+	let resp1 = engine.HandleRequest(req1)
+	t.Equal(resp1.status, 200)
+	t.Equal(resp1.headers.GetOr("X-Cache", ""), "MISS")
+	let outTp1 = resp1.headers.GetOr("traceparent", "")
+	t.Assert(outTp1.StartsWith("00-" + parentTraceId + "-"))
+	t.Assert(outTp1 != inboundTp) // Child span ID must differ from parent span ID
+
+	// Verify upstream received propagated child traceparent with same trace ID
+	let upSeenRaw = upTask.Join()
+	t.Assert(upSeenRaw.Contains("traceparent: " + outTp1))
+
+	// Request #2 (cache HIT)
+	let req2 = EdgeRequest.Simple("GET", "/api/items?user_id=999999")
+	req2.headers.Set("traceparent", inboundTp)
+	let resp2 = engine.HandleRequest(req2)
+	t.Equal(resp2.status, 200)
+	t.Equal(resp2.headers.GetOr("X-Cache", ""), "HIT")
+
+	// Inspect completed OpenTelemetry spans (low-cardinality route, cache HIT/MISS, zero secret leak)
+	let spans = engine.tracer.CompletedSpans()
+	t.Equal(spans.Len(), 2)
+	t.Equal(spans[0].name, "GET /api/")
+	t.Equal(spans[0].context.traceId.ToHex(), parentTraceId)
+	t.Equal(spans[0].parentSpanId.ToHex(), parentSpanId)
+
+	var foundMiss = false
+	var foundRoute = false
+	for attr in spans[0].attributes {
+		if attr.key == "edge.cache.status" && attr.value == otel.AttrValue.Str("MISS") {
+			foundMiss = true
+		}
+		if attr.key == "http.route" && attr.value == otel.AttrValue.Str("/api/") {
+			foundRoute = true
+		}
+		// Never leak high-cardinality query or sensitive auth tokens into span attributes!
+		t.Assert(attr.key != "authorization")
+		match attr.value {
+			.Str(sv) => {
+				t.Assert(!sv.Contains("top-secret-token"))
+				t.Assert(!sv.Contains("999999"))
+			}
+			_ => {}
+		}
+	}
+	t.Assert(foundMiss)
+	t.Assert(foundRoute)
+
+	var foundHit = false
+	for attr in spans[1].attributes {
+		if attr.key == "edge.cache.status" && attr.value == otel.AttrValue.Str("HIT") {
+			foundHit = true
+		}
+	}
+	t.Assert(foundHit)
+}
