@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  LIN_VERSION: "0.22.0-rc.1"
+  LIN_VERSION: "0.22.0-rc.2"
 
 jobs:
   check:
@@ -56,7 +56,7 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Run tests
         run: lin test --no-cache -v .
@@ -147,10 +147,15 @@ jobs:
           print("Pure-Lin boundary & SAFETY scan passed.")
           PY
 
-      - name: Source file size hard gate (<=600L)
+      - name: Source file size (<=600L) & 0-TODO hard gate
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          set -euo pipefail
+          if grep -RInE '\b(TODO|FIXME)\b' src cmd --include='*.lin'; then
+            echo "ERROR: TODO/FIXME marker found in source"
+            exit 1
+          fi
           python3 - <<'PY'
           import pathlib, sys
           MAX_LINES = 600
@@ -171,5 +176,15 @@ jobs:
               for b in bad:
                   print(" ", b)
               sys.exit(1)
-          print(f"Hard <=600L gate passed (max file = {max_seen}L).")
+          print(f"Hard <=600L & 0-TODO gate passed (max file = {max_seen}L).")
           PY
+
+      - name: Linux --no-libc static ELF build verification (cmd/edge)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          lin check --target x86_64-linux --deny-warnings .
+          lin build --target x86_64-linux --no-libc -o /tmp/edge_bin cmd/edge
+          file /tmp/edge_bin | grep -q "statically linked"
+          rm -f /tmp/edge_bin

@@ -92,7 +92,7 @@ rev = "15adb4705874455a8db28b74062dcf92600696ca"
 pkg = "lin-community/grove"
 version = "0.8.1"
 registry = "https://linlang-dev.github.io/packages"
-deps = ["url"]
+deps = ["bytes", "gzip", "url"]
 
 [[package]]
 name = "grpc"
@@ -218,7 +218,7 @@ rev = "f67dfe25ef2a9898e4ac0188f19702a2b45becf7"
 pkg = "lin-community/smart-http"
 version = "0.2.0"
 registry = "https://linlang-dev.github.io/packages"
-deps = ["bytes", "smart_socket"]
+deps = ["bytes", "smart_socket", "tlcp", "tls"]
 
 [[package]]
 name = "smart_socket"

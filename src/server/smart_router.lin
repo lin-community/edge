@@ -48,7 +48,7 @@ pub fun BuildEdgeHttpServerConfig(cfg: edge_core.EdgeConfig) -> smart_http.HttpS
 	var sc = smart_http.HttpServerConfig.Default()
 	sc.limits = BuildEdgeHttpLimits(cfg)
 	sc.maxKeepAliveRequests = cfg.maxKeepAliveRequests
-	sc.serverHeader = "edge/0.3.4"
+	sc.serverHeader = "edge/0.3.7"
 	sc.ctxPoolCap = 512
 	sc.noDelay = true
 	sc

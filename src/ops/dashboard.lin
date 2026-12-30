@@ -384,7 +384,7 @@ pub fun RenderEdgeDashboardHtmlWithNonce(
 		]
 		headerActionsHtml: loom_ui.Span("lui-badge", "Pure-Lin v0.3 · smart-http · H3")
 		content: content
-		sidebarFooter: loom_ui.Span("lui-muted", "edge 0.3.0")
+		sidebarFooter: loom_ui.Span("lui-muted", "edge 0.3.7")
 	})
 
 	// Build zero-CDN inline SVG telemetry & vector icon strip (single iconSet instance + svg sanitize).
