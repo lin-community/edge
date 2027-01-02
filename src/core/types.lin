@@ -42,14 +42,22 @@ pub struct EdgeError {
 }
 
 def EdgeError {
+	@Cold
 	pub fun New(kind: EdgeErrorKind, message: String) -> EdgeError {
 		EdgeError{ kind: kind; message: message }
 	}
 }
 
 def EdgeError: ToString {
+	@Cold
 	pub fun ToString(self) -> String {
-		"edge: " + self.kind.ToString() + ": " + self.message
+		let k = self.kind.ToString()
+		let sb = StringBuilder.WithCapacity(8 + k.Len() + self.message.Len())
+		sb.Append("edge: ")
+		sb.Append(k)
+		sb.Append(": ")
+		sb.Append(self.message)
+		sb.Build()
 	}
 }
 
@@ -212,8 +220,8 @@ pub fun GuessMimeType(path: String) -> String {
 pub fun SerializeHttp1ResponseInto(dst: List[U8], resp: EdgeResponse, keepAlive: Bool, headOnly: Bool) {
 	let sb = StringBuilder.WithCapacity(256)
 	sb.Append("HTTP/1.1 ")
-	sb.Append(resp.status.ToString())
-	sb.Append(" ")
+	sb.AppendI64(resp.status)
+	sb.AppendByte(b' ')
 	sb.Append(resp.reason)
 	sb.Append("\r\n")
 
@@ -233,7 +241,7 @@ pub fun SerializeHttp1ResponseInto(dst: List[U8], resp: EdgeResponse, keepAlive:
 	}
 	if !hasLen && resp.status != 204 && resp.status != 304 {
 		sb.Append("Content-Length: ")
-		sb.Append(resp.body.Len().ToString())
+		sb.AppendI64(resp.body.Len())
 		sb.Append("\r\n")
 	}
 	if !hasConn {

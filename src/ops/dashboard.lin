@@ -98,8 +98,11 @@ fun SanitizeNonce(raw: String) -> String {
 /// Zero `'unsafe-inline'`, zero `'unsafe-eval'`, zero external CDN origins.
 pub fun BuildDashboardCspHeader(nonce: String) -> String {
 	let safe = SanitizeNonce(nonce)
-	"default-src 'none'; style-src 'nonce-" + safe +
-		"'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+	let sb = StringBuilder.WithCapacity(160 + safe.Len())
+	sb.Append("default-src 'none'; style-src 'nonce-")
+	sb.Append(safe)
+	sb.Append("'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+	sb.Build()
 }
 
 /// Strictly sanitizes inline SVG markup via `lin-community/svg` (`svg.SanitizeSvg`),
@@ -183,7 +186,11 @@ pub fun RenderUpstreamTrafficChartSvg(
 		}
 		for i < cap {
 			let u = upstreams[i]
-			let rawLabel = u.pool + "#" + i.ToString()
+			let lsb = StringBuilder.WithCapacity(u.pool.Len() + 12)
+			lsb.Append(u.pool)
+			lsb.AppendByte(b'#')
+			lsb.AppendI64(i)
+			let rawLabel = lsb.Build()
 			labels.Push(if rawLabel.Len() > 24 {
 				rawLabel.Slice(0, 24)
 			} else {
@@ -220,11 +227,13 @@ pub fun RenderUpstreamTrafficChartSvg(
 /// Builds a compact geometric SVG brand mark sanitized through `svg.SanitizeSvg`.
 fun RenderSanitizedBrandEmblem(accent: String) -> String {
 	let safeAccent = icons.EscapeSvgAttr(accent)
-	let raw = #"<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 28 28" fill="none">"# +
-		#"<rect x="2" y="2" width="24" height="24" rx="6" stroke=""# + safeAccent +
-		#"" stroke-width="1.75"/>"# + #"<path d="M8 14h12M14 8l6 6-6 6" stroke=""# + safeAccent +
-		#"" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
-	SanitizeDashboardSvg(raw)
+	let sb = StringBuilder.WithCapacity(280 + safeAccent.Len() * 2)
+	sb.Append(#"<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 28 28" fill="none"><rect x="2" y="2" width="24" height="24" rx="6" stroke=""#)
+	sb.Append(safeAccent)
+	sb.Append(#"" stroke-width="1.75"/><path d="M8 14h12M14 8l6 6-6 6" stroke=""#)
+	sb.Append(safeAccent)
+	sb.Append(#"" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"#)
+	SanitizeDashboardSvg(sb.Build())
 }
 
 const DASHBOARD_VISUAL_CSS: String = ".le-viz-section{margin-top:1.25rem;display:grid;gap:1rem;grid-template-columns:repeat(auto-fit,minmax(320px,1fr))}.le-viz-card{background:var(--lui-surface,#0f172a);border:1px solid var(--lui-border,#1e293b);border-radius:12px;padding:1rem}.le-viz-head{display:flex;align-items:center;gap:0.5rem;margin-bottom:0.75rem;font-weight:600;font-size:0.95rem}.le-icon-bar{display:flex;flex-wrap:wrap;gap:0.75rem;margin:1rem 0 0.25rem 0;align-items:center}.le-pill{display:inline-flex;align-items:center;gap:0.4rem;padding:0.3rem 0.65rem;border-radius:999px;border:1px solid var(--lui-border,#1e293b);font-size:0.8rem}.le-chart-frame{width:100%;min-height:220px;overflow:hidden;border-radius:8px}"
@@ -289,8 +298,12 @@ pub fun RenderEdgeDashboardHtmlWithNonce(
 	var i: I64 = 0
 	for i < upstreams.Len() {
 		let u = upstreams[i]
+		let idSb = StringBuilder.WithCapacity(u.pool.Len() + 12)
+		idSb.Append(u.pool)
+		idSb.AppendByte(b'-')
+		idSb.AppendI64(i)
 		upRows.Push(loom_ui.TableRow{
-			id: u.pool + "-" + i.ToString()
+			id: idSb.Build()
 			cells: [
 				u.pool, u.addr, u.weight.ToString(), u.activeConns.ToString(), u.breakerState,
 				u.totalReqs.ToString(), u.totalErrors.ToString(),
@@ -384,7 +397,7 @@ pub fun RenderEdgeDashboardHtmlWithNonce(
 		]
 		headerActionsHtml: loom_ui.Span("lui-badge", "Pure-Lin v0.3 · smart-http · H3")
 		content: content
-		sidebarFooter: loom_ui.Span("lui-muted", "edge 0.3.7")
+		sidebarFooter: loom_ui.Span("lui-muted", "edge 0.3.9")
 	})
 
 	// Build zero-CDN inline SVG telemetry & vector icon strip (single iconSet instance + svg sanitize).

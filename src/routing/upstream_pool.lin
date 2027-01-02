@@ -53,10 +53,14 @@ def UpstreamPool {
 			let t = cfg.targets[i]
 			try edge_core.ValidateUpstreamHost(t.host, allowLoopback)
 			let health = try NodeHealthTracker.New(effThreshold, effOpenMs)
+			let addrSb = StringBuilder.WithCapacity(t.host.Len() + 8)
+			addrSb.Append(t.host)
+			addrSb.AppendByte(b':')
+			addrSb.AppendI64(t.port)
 			nodes.Push(UpstreamNode{
 				host: t.host
 				port: t.port
-				addr: t.host + ":" + t.port.ToString()
+				addr: addrSb.Build()
 				weight: if t.weight < 1 { 1 } else { t.weight }
 				currentWeight: 0
 				activeConns: 0
@@ -112,7 +116,11 @@ def UpstreamPool {
 		var ni: I64 = 0
 		for ni < newTargets.Len() {
 			let t = newTargets[ni]
-			let key = t.host + ":" + t.port.ToString()
+			let keySb = StringBuilder.WithCapacity(t.host.Len() + 8)
+			keySb.Append(t.host)
+			keySb.AppendByte(b':')
+			keySb.AppendI64(t.port)
+			let key = keySb.Build()
 			keptAddrs.Set(key, true)
 			var reused = false
 			var oi: I64 = 0

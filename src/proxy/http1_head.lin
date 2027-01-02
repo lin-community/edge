@@ -80,13 +80,21 @@ internal fun BuildStreamingUpstreamHead(
 		let v = req.headers.GetOr(k, "")
 		if k == "x-forwarded-for" {
 			if trusted && v.Len() > 0 && !edge_core.ContainsCtlOrCrLf(v.Bytes()) {
-				xff = v + ", " + req.clientIp
+				let xsb = StringBuilder.WithCapacity(v.Len() + req.clientIp.Len() + 2)
+				xsb.Append(v)
+				xsb.Append(", ")
+				xsb.Append(req.clientIp)
+				xff = xsb.Build()
 			}
 			continue
 		}
 		if k == "forwarded" {
 			if trusted && v.Len() > 0 && !edge_core.ContainsCtlOrCrLf(v.Bytes()) {
-				fwd = v + ", " + fwd
+				let fsb = StringBuilder.WithCapacity(v.Len() + fwd.Len() + 2)
+				fsb.Append(v)
+				fsb.Append(", ")
+				fsb.Append(fwd)
+				fwd = fsb.Build()
 			}
 			continue
 		}
@@ -109,7 +117,7 @@ internal fun BuildStreamingUpstreamHead(
 	sb.Append("\r\nVia: 1.1 edge\r\n")
 	if head.hasContentLength {
 		sb.Append("Content-Length: ")
-		sb.Append(head.contentLength.ToString())
+		sb.AppendI64(head.contentLength)
 		sb.Append("\r\n")
 	} else if head.isChunked {
 		sb.Append("Transfer-Encoding: chunked\r\n")

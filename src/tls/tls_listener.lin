@@ -119,7 +119,11 @@ def Tls13Listener {
 			time.SleepMillis(10)
 			waited += 10
 		}
-		(*self.inFlight).Load() == 0
+		let drained = (*self.inFlight).Load() == 0
+		if drained {
+			self.hooks.certs.ZeroizeActiveSecrets()
+		}
+		drained
 	}
 }
 

@@ -1,26 +1,85 @@
-//! Coroutine-safe `EdgeLock` implementation for threaded targets.
+//! Coroutine-safe `EdgeLock` with lock-free uncontended atomic fast path (`0`/`1`/`2` state)
+//! and native `Mutex` + `Channel[Unit]` FIFO direct-handoff slow path.
 
 @file:When(BuildTarget.HAS_THREADS)
 
-/// Portable mutex wrapper (`Channel[Bool](1)` on `HAS_THREADS`, no-op single-thread).
+import core.atomic
+
+struct EdgeLockState {
+	waiters: List[Channel[Unit]]
+	head: I64
+}
+
+/// Portable coroutine-safe mutex wrapper (native atomic+`Mutex` on `HAS_THREADS`, no-op single-thread).
 pub struct EdgeLock {
-	ch: Channel[Bool]
+	// 0 = unlocked, 1 = locked (no waiters), 2 = locked (contended / waiters present)
+	state: ^atomic.I64
+	mu: Mutex[EdgeLockState]
 }
 
 def EdgeLock {
 	pub fun New() -> EdgeLock {
-		let ch: Channel[Bool] = Channel[Bool].New(1)
-		_ = ch.TrySend(true)
-		EdgeLock{ ch: ch }
+		EdgeLock{
+			state: box atomic.I64.New(0)
+			mu: Mutex[EdgeLockState].New(EdgeLockState{ waiters: []; head: 0 })
+		}
 	}
 
 	pub fun Lock(self) {
-		let ch = self.ch
-		_ = <-ch
+		if (*self.state).CompareExchange(0, 1) {
+			return
+		}
+		let waitCh: ?Channel[Unit] = self.mu.With((st: ^EdgeLockState) => {
+			var res: ?Channel[Unit] = .None
+			let prev = (*self.state).Swap(2)
+			if prev != 0 {
+				let ch: Channel[Unit] = Channel[Unit].New(1)
+				(*st).waiters.Push(ch)
+				res = .Some(ch)
+			}
+			res
+		})
+		if let .Some(ch) = waitCh {
+			_ = <-ch
+		}
 	}
 
 	pub fun Unlock(self) {
-		let ch = self.ch
-		_ = ch.TrySend(true)
+		if (*self.state).CompareExchange(1, 0) {
+			return
+		}
+		let nextCh: ?Channel[Unit] = self.mu.With((st: ^EdgeLockState) => {
+			var res: ?Channel[Unit] = .None
+			if (*st).head < (*st).waiters.Len() {
+				let ch = (*st).waiters[(*st).head]
+				(*st).head += 1
+				if (*st).head >= (*st).waiters.Len() {
+					(*st).waiters.Clear()
+					(*st).head = 0
+					(*self.state).Store(1)
+				} else {
+					if (*st).head >= 32 && (*st).head * 2 >= (*st).waiters.Len() {
+						let rem = (*st).waiters.Len() - (*st).head
+						var i: I64 = 0
+						for i < rem {
+							(*st).waiters.Set(i, (*st).waiters[(*st).head + i])
+							i += 1
+						}
+						for (*st).waiters.Len() > rem {
+							_ = (*st).waiters.Pop()
+						}
+						(*st).head = 0
+					}
+					(*self.state).Store(2)
+				}
+				res = .Some(ch)
+			} else {
+				(*self.state).Store(0)
+			}
+			res
+		})
+		if let .Some(ch) = nextCh {
+			_ = ch.TrySend(.())
+		}
 	}
 }

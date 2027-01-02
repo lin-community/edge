@@ -48,7 +48,7 @@ pub fun BuildEdgeHttpServerConfig(cfg: edge_core.EdgeConfig) -> smart_http.HttpS
 	var sc = smart_http.HttpServerConfig.Default()
 	sc.limits = BuildEdgeHttpLimits(cfg)
 	sc.maxKeepAliveRequests = cfg.maxKeepAliveRequests
-	sc.serverHeader = "edge/0.3.7"
+	sc.serverHeader = "edge/0.3.9"
 	sc.ctxPoolCap = 512
 	sc.noDelay = true
 	sc
@@ -68,7 +68,13 @@ pub fun RequestCtxToEdgeRequest(ctx: smart_http.RequestCtx) -> edge_core.EdgeReq
 		}
 		if lk != "x-tls-client-cn" {
 			match headers.Get(lk) {
-				.Some(prev) => headers.Set(lk, prev + ", " + h.value)
+				.Some(prev) => {
+					let jsb = StringBuilder.WithCapacity(prev.Len() + h.value.Len() + 2)
+					jsb.Append(prev)
+					jsb.Append(", ")
+					jsb.Append(h.value)
+					headers.Set(lk, jsb.Build())
+				}
 				.None => headers.Set(lk, h.value)
 			}
 		}
@@ -154,7 +160,11 @@ pub fun ServeStaticSendFile(
 		ctx.Text(404, "static directory not configured")
 		return .Ok(true)
 	}
-	let fullPath = staticDir + "/" + cleanRel
+	let pathSb = StringBuilder.WithCapacity(staticDir.Len() + cleanRel.Len() + 1)
+	pathSb.Append(staticDir)
+	pathSb.AppendByte(b'/')
+	pathSb.Append(cleanRel)
+	let fullPath = pathSb.Build()
 	let meta = match fs.Stat(fullPath) {
 		.Ok(m) => m
 		.Err(_) => {
@@ -178,10 +188,14 @@ pub fun ServeStaticSendFile(
 				let start = bounds.0
 				let endInc = bounds.1
 				let count = endInc - start + 1
-				ctx.SetHeader(
-					"Content-Range",
-					"bytes " + start.ToString() + "-" + endInc.ToString() + "/" + meta.size.ToString(),
-				)
+				let crSb = StringBuilder.WithCapacity(48)
+				crSb.Append("bytes ")
+				crSb.AppendI64(start)
+				crSb.AppendByte(b'-')
+				crSb.AppendI64(endInc)
+				crSb.AppendByte(b'/')
+				crSb.AppendI64(meta.size)
+				ctx.SetHeader("Content-Range", crSb.Build())
 				match ctx.SendFileRange(206, fullPath, start, count, mime) {
 					.Ok(_) => return .Ok(true)
 					.Err(e) => return .Err(edge_core.EdgeError.New(.Io, "sendfile range failed: " + e.ToString()))
@@ -283,7 +297,12 @@ fun TryServeCachedUpstreamFast(
 	} else {
 		ctx.Path()
 	}
-	let cacheKey = "up:" + poolName + ":" + rawTarget
+	let ckSb = StringBuilder.WithCapacity(4 + poolName.Len() + rawTarget.Len())
+	ckSb.Append("up:")
+	ckSb.Append(poolName)
+	ckSb.AppendByte(b':')
+	ckSb.Append(rawTarget)
+	let cacheKey = ckSb.Build()
 	let hit = match eng.cache.Get(cacheKey, edge_cache.NowMillis()) {
 		.Some(e) => e
 		.None => return false

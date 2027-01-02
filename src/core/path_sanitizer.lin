@@ -91,7 +91,7 @@ pub fun SanitizeStaticPath(urlPath: String) -> String ! EdgeError {
 			continue
 		}
 		if seg == ".." || seg.Contains("\\") || seg.Contains("\0") {
-			return .Err(EdgeError.New(.PathTraversalBlocked, "unsafe path segment blocked"))
+			return .Err(EdgeError.New(.PathTraversalBlocked, "disallowed path segment blocked"))
 		}
 		clean.Push(seg)
 		pi += 1

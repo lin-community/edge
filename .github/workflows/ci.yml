@@ -56,10 +56,15 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings --include-tests .
+        run: |
+          lin check --deny-warnings --include-tests .
+          lin check --deny-warnings ./cmd/edge
 
       - name: Run tests
-        run: lin test --no-cache -v .
+        run: |
+          lin test --no-cache -v .
+          lin test --no-cache --opt speed .
+          lin test --no-cache --opt size .
 
       - name: Run tests with race detector
         if: runner.os == 'Linux'
@@ -188,3 +193,22 @@ jobs:
           lin build --target x86_64-linux --no-libc -o /tmp/edge_bin cmd/edge
           file /tmp/edge_bin | grep -q "statically linked"
           rm -f /tmp/edge_bin
+
+  canary-023:
+    name: Canary (Lin latest/0.23-dev, non-blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install latest Lin canary
+        shell: bash
+        run: |
+          LIN_NO_MODIFY_PATH=1 curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
+          echo "$HOME/.lin/bin" >> "$GITHUB_PATH"
+          echo "LIN_HOME=$HOME/.lin" >> "$GITHUB_ENV"
+      - name: Canary check & test
+        run: |
+          lin --version
+          lin fetch .
+          lin check --deny-warnings --include-tests .
+          lin test --no-cache .

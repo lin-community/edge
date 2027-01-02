@@ -81,11 +81,19 @@ internal fun FormatForwardedElement(clientIp: String, proto: String) -> String {
 	} else {
 		"unknown"
 	}
+	let sb = StringBuilder.WithCapacity(ip.Len() + proto.Len() + 16)
 	if ip.Contains(":") {
-		"for=\"[" + ip + "]\";proto=" + proto
+		sb.Append("for=\"[")
+		sb.Append(ip)
+		sb.Append("]\";proto=")
+		sb.Append(proto)
 	} else {
-		"for=" + ip + ";proto=" + proto
+		sb.Append("for=")
+		sb.Append(ip)
+		sb.Append(";proto=")
+		sb.Append(proto)
 	}
+	sb.Build()
 }
 
 /// Returns `true` if HTTP `method` is safe/idempotent for automatic upstream retry.
@@ -140,13 +148,22 @@ internal fun BuildUpstreamRequestHeadStr(
 		let v = req.headers.GetOr(k, "")
 		if k == "x-forwarded-for" {
 			if trusted && v.Len() > 0 && !edge_core.ContainsCtlOrCrLf(v.Bytes()) {
-				xff = v + ", " + req.clientIp
+				let xsb = StringBuilder.WithCapacity(v.Len() + req.clientIp.Len() + 2)
+				xsb.Append(v)
+				xsb.Append(", ")
+				xsb.Append(req.clientIp)
+				xff = xsb.Build()
 			}
 			continue
 		}
 		if k == "forwarded" {
 			if trusted && v.Len() > 0 && !edge_core.ContainsCtlOrCrLf(v.Bytes()) {
-				forwardedVal = v + ", " + FormatForwardedElement(req.clientIp, proto)
+				let elem = FormatForwardedElement(req.clientIp, proto)
+				let fsb = StringBuilder.WithCapacity(v.Len() + elem.Len() + 2)
+				fsb.Append(v)
+				fsb.Append(", ")
+				fsb.Append(elem)
+				forwardedVal = fsb.Build()
 			}
 			continue
 		}

@@ -62,9 +62,9 @@ def EdgeTracer {
 			"edge"
 		}
 		let mem = otel.MemorySpanExporter.New()
-		let res = otel.Resource.New(name).WithServiceVersion("0.3.7")
+		let res = otel.Resource.New(name).WithServiceVersion("0.3.9")
 		let provider = otel.TracerProvider.New(res).WithMemoryExporter(mem)
-		let tracer = provider.TracerWithVersion("edge", "0.3.7")
+		let tracer = provider.TracerWithVersion("edge", "0.3.9")
 		EdgeTracer{
 			provider: provider
 			tracer: tracer

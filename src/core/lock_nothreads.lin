@@ -2,7 +2,7 @@
 
 @file:When(!BuildTarget.HAS_THREADS)
 
-/// Portable mutex wrapper (`Channel[Bool](1)` on `HAS_THREADS`, no-op single-thread).
+/// Portable coroutine-safe mutex wrapper (native atomic+`Mutex` on `HAS_THREADS`, no-op single-thread).
 pub struct EdgeLock {
 	dummy: Bool
 }

@@ -359,7 +359,11 @@ def EdgeEngine {
 		if cfg.staticDir.Len() == 0 {
 			return edge_core.EdgeResponse.Text(404, "static directory not configured")
 		}
-		let fullPath = cfg.staticDir + "/" + cleanRel
+		let fpSb = StringBuilder.WithCapacity(cfg.staticDir.Len() + cleanRel.Len() + 1)
+		fpSb.Append(cfg.staticDir)
+		fpSb.AppendByte(b'/')
+		fpSb.Append(cleanRel)
+		let fullPath = fpSb.Build()
 		let rawBytes = match ReadStaticFile(fullPath) {
 			.Ok(b) => b
 			.Err(_) => return edge_core.EdgeResponse.Text(404, "not found")
@@ -439,7 +443,12 @@ def EdgeEngine {
 			}
 		}
 
-		let cacheKey = "up:" + poolName + ":" + req.target
+		let ckSb = StringBuilder.WithCapacity(4 + poolName.Len() + req.target.Len())
+		ckSb.Append("up:")
+		ckSb.Append(poolName)
+		ckSb.AppendByte(b':')
+		ckSb.Append(req.target)
+		let cacheKey = ckSb.Build()
 		let nowMs = edge_cache.NowMillis()
 		if let .Some(hit) = self.cache.Get(cacheKey, nowMs) {
 			self.metrics.cacheHitsTotal.Inc()

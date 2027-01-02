@@ -93,7 +93,12 @@ def EdgeConfig {
 			443
 		}
 		let ma = if maxAgeSec >= 0 { maxAgeSec } else { 86400 }
-		"h3=\":" + p.ToString() + "\"; ma=" + ma.ToString()
+		let sb = StringBuilder.WithCapacity(32)
+		sb.Append("h3=\":")
+		sb.AppendI64(p)
+		sb.Append("\"; ma=")
+		sb.AppendI64(ma)
+		sb.Build()
 	}
 
 	/// Validates bounds and SSRF policy across every configured upstream target.

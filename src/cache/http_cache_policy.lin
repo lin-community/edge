@@ -131,10 +131,14 @@ pub fun BuildCachedHttpResponse(
 				let r206 = edge_core.EdgeResponse.New(206, entry.contentType, part)
 				r206.headers.Set("ETag", entry.etag)
 				r206.headers.Set("Accept-Ranges", "bytes")
-				r206.headers.Set(
-					"Content-Range",
-					"bytes " + start.ToString() + "-" + endInc.ToString() + "/" + entry.body.Len().ToString(),
-				)
+				let crSb = StringBuilder.WithCapacity(48)
+				crSb.Append("bytes ")
+				crSb.AppendI64(start)
+				crSb.AppendByte(b'-')
+				crSb.AppendI64(endInc)
+				crSb.AppendByte(b'/')
+				crSb.AppendI64(entry.body.Len())
+				r206.headers.Set("Content-Range", crSb.Build())
 				r206.headers.Set("X-Cache", cacheLabel)
 				return r206
 			}

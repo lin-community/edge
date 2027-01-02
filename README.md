@@ -2,7 +2,7 @@ English | [简体中文](README.zh-CN.md)
 
 # edge
 
-**Pure-Lin all-in-one edge proxy (`v0.3.4`) powered by `smart-http 0.1.3` L7 ingress & compressed radix router, `quic` HTTP/3 + `Alt-Svc`, native TLS 1.3 (`tls 0.5.2`, + optional mTLS) & verified GM/T 0024 SM2 dual-certificate TLCP 1.1 termination, lock-free COW `ConfigStore`/`RouteStore` snapshots, pooled HTTP/1.1 Keep-Alive + zero-copy `WriteAllVectored` / `SpliceTo` L4/L7 proxy, WebSocket/gRPC/streaming proxy, Nacos/etcd discovery, OpenTelemetry tracing, 2-tier CDN with Singleflight, `gzip` / `brotli` / `zstd` negotiation, `lin-fn` serverless runtime, zero-CDN `svg` / `icons` / `chart` / `loom-ui` ops dashboard, and Prometheus metrics.**
+**Pure-Lin all-in-one edge proxy (`v0.3.9`) powered by `smart-http 0.2.4` L7 ingress & compressed radix router, `quic 0.1.6` HTTP/3 + `Alt-Svc`, native TLS 1.3 (`tls 0.5.4`, + optional mTLS, volatile secret zeroization on hot-swap/drain) & verified GM/T 0024 SM2 dual-certificate TLCP 1.1 (`tlcp 0.1.8`) termination, lock-free atomic `EdgeLock` + COW `ConfigStore`/`RouteStore` snapshots, pooled HTTP/1.1 Keep-Alive + zero-copy `WriteAllVectored` / `SpliceTo` L4/L7 proxy, WebSocket/gRPC/streaming proxy, Nacos/etcd discovery, OpenTelemetry tracing, 2-tier CDN with Singleflight, `gzip` / `brotli` / `zstd` negotiation, `lin-fn` serverless runtime, zero-CDN `svg` / `icons` / `chart` / `loom-ui` ops dashboard, and Prometheus metrics.**
 
 - **100% Pure Lin**: Zero `unsafe`, zero FFI (`std.ffi` / `@Extern` / `@Link`), zero JVM/Node/CGO runtime dependencies.
 - **Embeddable Library + Standalone Single Binary**: Embed `edge.EdgeEngine` / `SmartEdgeServer` / `EdgeH3Server` / `EdgeTlsServer` / `EdgeTlcpServer` / `EdgeServer` in any Lin application, or run the `edge` CLI binary directly (`6.1 MiB` stripped with full `smart-http` + `quic` + `tlcp` + `svg`/`icons`/`chart` stack).
@@ -13,7 +13,7 @@ Requires **Lin `>=0.22.0`**.
 
 ```toml
 [dependencies]
-edge = { pkg = "lin-community/edge", version = "0.3.4" }
+edge = { pkg = "lin-community/edge", version = "0.3.9" }
 ```
 
 ## Architecture & Directory Layout (`src/` Acyclic DAG)
@@ -129,36 +129,29 @@ pub fun Main() -> I64 {
   - `/_edge/dashboard` serves zero external CDNs, escapes all dynamic HTML/SVG inputs, sanitizes inline geometric SVGs via `svg.SanitizeSvg`, and enforces a per-request CSPRNG `Content-Security-Policy` nonce (`default-src 'none'; style-src 'nonce-...'`).
 - **Honest Scope Declaration**:
   - `EdgeH3Server` / `H3Listener` is verified end-to-end offline over UDP loopback using pure-Lin `quic.H3Server` + `quic.H3Client` (including anti-amplification Retry, CDN cache HIT/MISS, and OTel `"h3"` tracing); external `curl --http3-only` wire interoperability is explicitly tracked as Gate 7.
+  - Multi-vector timed loopback stress testing (`--opt speed --cpu armv8.2-a-crypto`) was verified on `aarch64-macos`; a 24-hour production `x86_64-linux` soak test remains an explicit post-dev gap prior to large-scale rollout.
   - `SmartEdgeServer.BindTlcp` & `EdgeTlcpServer` are verified live over loopback with real SM2 dual-cert PKI across `ECC_SM4_GCM_SM3`, `ECC_SM4_CBC_SM3`, and TLCP mTLS; external Nacos/etcd daemons are tested via unit/adapter checks offline.
   - gRPC proxy uses HTTP/1.1 + 5-byte length-prefixed framing + chunked trailers (not full HTTP/2 stream multiplexing).
   - `lin-fn` executes native in-process handlers under deterministic `WasmSandboxBudget` quotas and provides clean extension points for external `wasm32-wasi` or `.lbc` hot-update runners.
 
-## Benchmarks & Verification
+## Benchmarks & Verification (`v0.3.9`, `Lin 0.22.0`)
 
-Measured with official `Lin 0.22.0-rc.1 --opt speed` on Apple M6 (`aarch64-macos`).
+Measured with `Lin 0.22.0` GA (`--opt speed`, `aarch64-macos`), `33/33` tests passing across `--opt none`, `--opt size`, `--opt speed`, and `--race` (`0` `unsafe`, `0` non-test FFI, `0` `Channel[Bool](1)`, max file `544L <= 600L`).
 
-### Live HTTP Throughput (`bench_http`, Before `0.3.3` vs After `0.3.4` vs Go `httputil.ReverseProxy`)
+### Microbenchmarks (`lin bench --opt speed --samples 3 --time 100ms`, `0.3.9`)
 
-| Workload (`bench_http`, 3s) | Before (`0.3.3`) | After (`0.3.4`) | Speedup / Reference |
-|---|---:|---:|---|
-| `/healthz` L7 Dispatch (`4t × 64c`) | 121,280 RPS (p99 2,291 µs) | **161,181 RPS (p99 948 µs, 0 err)** | **+32.9% RPS / 2.4× tighter p99** |
-| `/api/cached` CDN Cache HIT (`4t × 64c`) | 74,124 RPS (p50 597 µs) | **95,071 RPS (p50 492 µs, 0 err)** | **+28.3% RPS** (zero-alloc ctx HIT path) |
-| `/api/live` Uncached Reverse Proxy (`4t × 32c`) | 15,235 RPS (p50 1,966 µs) | **55,437 RPS (p50 456 µs, 0 err)** | **3.64×** vs `0.3.3` / **2.20× faster than Go `httputil.ReverseProxy`** (`25,195 RPS`, 30 err) |
-
-### Microbenchmarks (`lin bench --samples 3 --time 150ms`, `0.3.3` -> `0.3.4`)
-
-| Benchmark | Before (`0.3.3`) | After (`0.3.4`) | Alloc / Op (`0.3.4`) |
+| Benchmark | `0.3.9` (`--opt speed`) | `0.3.9` (`--cpu armv8.2-a-crypto --pgo`) | Alloc / Op |
 | :--- | :---: | :---: | :---: |
-| `BenchSmartHttpRadixDispatch` | `13.1 us` (`59 allocs`) | **`681.2 ns`** (**19.2× faster**) | **`0 B` / `0 allocs`** |
-| `BenchCdnCacheHit4KB` | `274.2 ns` (`13.91 GB/s`) | **`273.1 ns`** (`13.97 GB/s`) | `0 B` / `0 allocs` |
-| `BenchCompressGzip4KB` | `56.4 us` (`69.3 MB/s`) | **`33.0 us`** (`118.4 MB/s`, **1.71×**) | `38.6 KB` / `26 allocs` |
-| `BenchCompressBrotli4KB` | `252.9 us` (`15.4 MB/s`) | **`83.5 us`** (`46.8 MB/s`, **3.03×**) | `143.4 KB` / `118 allocs` |
-| `BenchCompressZstd4KB` | `43.3 us` (`90.1 MB/s`) | **`45.1 us`** (`86.6 MB/s`) | `545.4 KB` / `62 allocs` |
-| `BenchParseHttp1AntiSmuggling` | `3.3 us` (`43.5 MB/s`) | **`3.2 us`** (`44.3 MB/s`) | `819 B` / `12 allocs` |
-| `BenchRouteMatch` | `59.8 ns` | **`74.9 ns`** (ByteTree bucketed) | `0 B` / `0 allocs` |
-| `BenchLinFnInvoke` | `1.7 us` | **`1.6 us`** | `721 B` / `7 allocs` |
-| `BenchH3EdgeTranslation` | `12.9 us` | **`11.7 us`** | `5.9 KB` / `72 allocs` |
-| `BenchRenderZeroCdnDashboard` | `350.5 us` | **`328.0 us`** | `148.8 KB` / `1409 allocs` |
+| `BenchCdnCacheHit4KB` | **`104.3 ns`** (`36.56 GB/s`, `-41.3%`) | `110.6 ns` (`34.50 GB/s`) | **`0 B` / `0 allocs`** |
+| `BenchRouteMatch` | **`60.3 ns`** (`-9.8%`) | `70.5 ns` | **`0 B` / `0 allocs`** |
+| `BenchSmartHttpRadixDispatch` | `569.2 ns` (`-4.8%`) | **`539.4 ns`** (`-9.8%`) | **`0 B` / `0 allocs`** |
+| `BenchLinFnInvoke` | `1.3 us` (`-14.5%`) | **`1.3 us`** (`-19.1%`) | `724 B` / `7 allocs` |
+| `BenchParseHttp1AntiSmuggling` | **`2.6 us`** (`54.5 MB/s`, `-13.5%`) | `3.1 us` (`46.5 MB/s`) | `802 B` / `11 allocs` |
+| `BenchH3EdgeTranslation` | `8.5 us` (`-8.1%`) | **`7.9 us`** (`-13.7%`) | `4.7 KB` / `46 allocs` |
+| `BenchCompressGzip4KB` | `32.1 us` (`121.6 MB/s`, `-11.1%`) | **`30.3 us`** (`129.0 MB/s`, `-16.2%`) | `38.6 KB` / `26 allocs` |
+| `BenchCompressZstd4KB` | `41.7 us` (`93.6 MB/s`, `-28.1%`) | **`37.2 us`** (`105.0 MB/s`, `-35.9%`) | `225.5 KB` / `62 allocs` |
+| `BenchCompressBrotli4KB` | `92.1 us` (`42.4 MB/s`, `-64.2%`) | **`85.8 us`** (`45.5 MB/s`, `-66.6%`) | `143.4 KB` / `118 allocs` |
+| `BenchRenderZeroCdnDashboard` | `137.0 us` (`-10.3%`) | **`133.6 us`** (`-12.5%`) | `83.6 KB` / `441 allocs` |
 
 ## License
 
